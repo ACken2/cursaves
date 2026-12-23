@@ -1,5 +1,6 @@
 """Import operations -- writes to Cursor's databases with safety checks."""
 
+import contextlib
 import gzip
 import hashlib
 import json
@@ -7,11 +8,76 @@ import os
 import platform
 import subprocess
 import sys
+import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from . import db, paths
+
+
+def _coerce_timestamp_ms(value: Any) -> int:
+    """Convert int/float/numeric str timestamps to a non-negative int.
+
+    Returns 0 for None or non-numeric values.
+    """
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value if value >= 0 else 0
+    if isinstance(value, float):
+        if value != value:  # NaN
+            return 0
+        n = int(value)
+        return n if n >= 0 else 0
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return 0
+        try:
+            if any(ch in text for ch in ".eE"):
+                n = int(float(text))
+            else:
+                n = int(text)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        return n if n >= 0 else 0
+    return 0
+
+
+def _parse_iso_to_epoch_ms(ts_str: Optional[str]) -> int:
+    """Parse an ISO-8601 timestamp to epoch milliseconds.
+
+    Trailing ``Z`` and explicit offsets are accepted. Naive timestamps are
+    treated as UTC. Returns 0 on empty or malformed input.
+    """
+    if not ts_str or not isinstance(ts_str, str):
+        return 0
+    text = ts_str.strip()
+    if not text:
+        return 0
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return 0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    try:
+        return int(dt.timestamp() * 1000)
+    except (OSError, OverflowError, ValueError):
+        return 0
+
+
+def _snapshot_archive_exists(project_snap_dir: Path, composer_id: str) -> bool:
+    """Return True if a snapshot archive exists for composer_id."""
+    return (
+        (project_snap_dir / f"{composer_id}.json.gz").exists()
+        or (project_snap_dir / f"{composer_id}.json.gz.00").exists()
+        or (project_snap_dir / f"{composer_id}.json").exists()
+    )
 
 
 def _get_shard_paths(base_path: Path) -> list[Path]:
@@ -155,11 +221,14 @@ def rewrite_paths(data: Any, old_prefix: str, new_prefix: str) -> Any:
         return data
 
 
-def find_or_create_workspace(project_path: str) -> Path:
+def find_or_create_workspace(project_path: str, local_only: bool = False) -> Path:
     """Find an existing workspace dir for the project, or create a new one.
 
     On Linux, prefers the deterministic MD5 workspace id derived from the
     project path and inode when that directory already exists.
+
+    When local_only is True, only file:// workspaces are considered so SSH
+    vscode-remote:// workspaces sharing the same path string are ignored.
 
     Returns the workspace directory path.
     """
@@ -174,7 +243,9 @@ def find_or_create_workspace(project_path: str) -> Path:
         except OSError:
             expected_ws_id = None
 
-    existing = paths.find_workspace_dirs_for_project(project_path)
+    existing = paths.find_workspace_dirs_for_project(
+        project_path, local_only=local_only
+    )
     if existing:
         if expected_ws_id:
             for ws_dir in existing:
@@ -215,6 +286,7 @@ def _check_conflict(
     composer_id: str,
     incoming_bubble_ids: set[str],
     incoming_header_ids: Optional[set[str]] = None,
+    _cdb: Optional[db.CursorDB] = None,
 ) -> str:
     """Compare local chat state against incoming snapshot.
 
@@ -233,10 +305,15 @@ def _check_conflict(
     if not global_db_path.exists():
         return "new"
 
-    with db.CursorDB(global_db_path) as cdb:
-        local_keys = cdb.list_keys(f"bubbleId:{composer_id}:")
-        local_data = cdb.get_json(f"composerData:{composer_id}")
-        local_conv_headers = cdb.get_conv_header_chunks(composer_id)
+    if _cdb is not None:
+        local_keys = _cdb.list_keys(f"bubbleId:{composer_id}:")
+        local_data = _cdb.get_json(f"composerData:{composer_id}")
+        local_conv_headers = _cdb.get_conv_header_chunks(composer_id)
+    else:
+        with db.CursorDB(global_db_path) as cdb:
+            local_keys = cdb.list_keys(f"bubbleId:{composer_id}:")
+            local_data = cdb.get_json(f"composerData:{composer_id}")
+            local_conv_headers = cdb.get_conv_header_chunks(composer_id)
 
     if not local_keys:
         return "new"
@@ -274,6 +351,8 @@ def import_snapshot(
     target_project_path: str,
     target_workspace_dir: Optional[Path] = None,
     skip_backup: bool = False,
+    _on_before_mutate: Optional[Callable[[Path], None]] = None,
+    _cdb: Optional[db.CursorDB] = None,
 ) -> bool:
     """Import a conversation snapshot into Cursor's databases.
 
@@ -330,17 +409,24 @@ def import_snapshot(
     incoming_header_ids = db.get_conversation_header_bubble_ids(composer_data, conv_headers)
     conflict = _check_conflict(
         global_db_path, composer_id, incoming_bubble_ids, incoming_header_ids,
+        _cdb=_cdb,
     )
     chat_name = composer_data.get("name", "Untitled")
     source_label = snapshot.get("sourceHost") or snapshot.get("sourceMachine") or "remote"
     snap_count = db.get_conversation_message_count(composer_data, conv_headers)
 
     if conflict == "local_ahead":
-        with db.CursorDB(global_db_path) as cdb:
-            ld = cdb.get_json(f"composerData:{composer_id}")
+        if _cdb is not None:
+            ld = _cdb.get_json(f"composerData:{composer_id}")
             local_count = db.get_conversation_message_count(
-                ld, cdb.get_conv_header_chunks(composer_id)
+                ld, _cdb.get_conv_header_chunks(composer_id)
             )
+        else:
+            with db.CursorDB(global_db_path) as cdb:
+                ld = cdb.get_json(f"composerData:{composer_id}")
+                local_count = db.get_conversation_message_count(
+                    ld, cdb.get_conv_header_chunks(composer_id)
+                )
         print(
             f"  Skipped: \"{chat_name}\" — local has {local_count} msgs, "
             f"snapshot has {snap_count} (local is newer, nothing to import)"
@@ -354,13 +440,15 @@ def import_snapshot(
             else find_or_create_workspace(target_path)
         )
         has_headers_table = False
-        if global_db_path.exists():
+        if _cdb is not None:
+            has_headers_table = _cdb.has_table("composerHeaders")
+        elif global_db_path.exists():
             with db.CursorDB(global_db_path) as cdb:
                 has_headers_table = cdb.has_table("composerHeaders")
         if has_headers_table:
             is_registered = any(
                 h.get("composerId") == composer_id
-                for h in paths._build_global_headers_map().get(ws_dir.name, [])
+                for h in paths._build_global_headers_map(_cdb=_cdb).get(ws_dir.name, [])
             )
         else:
             is_registered = composer_id in paths.get_workspace_composer_ids(
@@ -378,11 +466,16 @@ def import_snapshot(
                     print(f"  Backed up workspace DB to {backup_path.name}")
 
             local_data = None
-            if global_db_path.exists():
+            if _cdb is not None:
+                local_data = _cdb.get_json(f"composerData:{composer_id}")
+            elif global_db_path.exists():
                 with db.CursorDB(global_db_path) as cdb:
                     local_data = cdb.get_json(f"composerData:{composer_id}")
             if not isinstance(local_data, dict):
                 local_data = composer_data
+
+            if _on_before_mutate is not None:
+                _on_before_mutate(ws_dir)
 
             target_ws_ident = _build_workspace_identifier(ws_dir)
             if isinstance(local_data, dict):
@@ -407,11 +500,17 @@ def import_snapshot(
         print(f"  New chat: \"{chat_name}\" ({snap_count} msgs from {source_label})")
 
     if conflict == "incoming_newer":
-        with db.CursorDB(global_db_path) as cdb:
-            ld = cdb.get_json(f"composerData:{composer_id}")
+        if _cdb is not None:
+            ld = _cdb.get_json(f"composerData:{composer_id}")
             local_count = db.get_conversation_message_count(
-                ld, cdb.get_conv_header_chunks(composer_id)
+                ld, _cdb.get_conv_header_chunks(composer_id)
             )
+        else:
+            with db.CursorDB(global_db_path) as cdb:
+                ld = cdb.get_json(f"composerData:{composer_id}")
+                local_count = db.get_conversation_message_count(
+                    ld, cdb.get_conv_header_chunks(composer_id)
+                )
         print(
             f"  Updating: \"{chat_name}\" — local has {local_count} msgs, "
             f"snapshot has {snap_count} from {source_label}"
@@ -439,6 +538,9 @@ def import_snapshot(
     else:
         ws_dir = find_or_create_workspace(target_path)
     composer_data["workspaceIdentifier"] = _build_workspace_identifier(ws_dir)
+
+    if _on_before_mutate is not None:
+        _on_before_mutate(ws_dir)
 
     # ── Step 1: Backup global DB ────────────────────────────────────
     if not skip_backup and global_db_path.exists():
@@ -861,6 +963,256 @@ def import_all_snapshots(
         project_snapshots, target_project_path, force=force,
         target_workspace_dir=target_workspace_dir,
     )
+
+
+def evaluate_conversation_dirty(
+    composer_id: str,
+    project_snap_dir: Path,
+    global_cdb: db.CursorDB,
+    conv_header: Optional[dict] = None,
+    now_ms: Optional[int] = None,
+) -> tuple[bool, str]:
+    """Return whether a local conversation needs to be exported.
+
+    Reasons: missing_local, empty_draft, new, corrupt_meta, behind,
+    local_ahead, updated, up_to_date.
+    """
+    local_data = global_cdb.get_json(f"composerData:{composer_id}")
+    local_conv = global_cdb.get_conv_header_chunks(composer_id)
+    if not isinstance(local_data, dict):
+        return (False, "missing_local")
+
+    header = conv_header if isinstance(conv_header, dict) else {}
+    local_count = db.get_conversation_message_count(local_data, local_conv)
+    name = (local_data.get("name") or header.get("name") or "").strip()
+
+    if local_count == 0 and not name:
+        return (False, "empty_draft")
+
+    meta_path = project_snap_dir / f"{composer_id}.meta.json"
+    if not meta_path.exists() or not _snapshot_archive_exists(project_snap_dir, composer_id):
+        return (True, "new")
+
+    try:
+        meta = json.loads(meta_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return (True, "corrupt_meta")
+    if not isinstance(meta, dict):
+        return (True, "corrupt_meta")
+
+    raw_count = meta.get("messageCount")
+    if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count < 0:
+        return (True, "corrupt_meta")
+    snap_count = raw_count
+    if local_count < snap_count:
+        return (False, "behind")
+    if local_count > snap_count:
+        return (True, "local_ahead")
+
+    local_updated_ms = max(
+        _coerce_timestamp_ms(header.get("lastUpdatedAt")),
+        _coerce_timestamp_ms(header.get("conversationCheckpointLastUpdatedAt")),
+        _coerce_timestamp_ms(local_data.get("lastUpdatedAt")),
+        _coerce_timestamp_ms(local_data.get("conversationCheckpointLastUpdatedAt")),
+    )
+    if "lastUpdatedAt" in meta:
+        meta_last_updated = _coerce_timestamp_ms(meta.get("lastUpdatedAt"))
+        if local_updated_ms > meta_last_updated:
+            return (True, "updated")
+        return (False, "up_to_date")
+
+    exported_ms = _parse_iso_to_epoch_ms(meta.get("exportedAt"))
+    current_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    if (
+        exported_ms > 0
+        and local_updated_ms <= current_ms + 60_000
+        and local_updated_ms > exported_ms + 2_000
+    ):
+        return (True, "updated")
+    return (False, "up_to_date")
+
+
+def _extract_composer_id_from_snapshot_path(sf: Path) -> str:
+    """Extract composer ID from a snapshot path (.json.gz.00, .json.gz, or .json)."""
+    name = sf.name
+    if name.endswith(".json.gz.00"):
+        return name[: -len(".json.gz.00")]
+    if name.endswith(".json.gz"):
+        return name[: -len(".json.gz")]
+    if name.endswith(".json"):
+        return name[: -len(".json")]
+    return sf.stem
+
+
+def _can_fast_skip_snapshot(sf: Path, ws_dir: Path, read_cdb: db.CursorDB) -> bool:
+    """Return True when a snapshot can be skipped without decompression.
+
+    All three conditions in the implementation plan must hold.
+    """
+    cid = _extract_composer_id_from_snapshot_path(sf)
+    meta_path = sf.parent / f"{cid}.meta.json"
+    if not meta_path.exists():
+        return False
+    try:
+        meta = json.loads(meta_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(meta, dict):
+        return False
+    message_count = meta.get("messageCount")
+    if not isinstance(message_count, int) or isinstance(message_count, bool) or message_count < 0:
+        return False
+    meta_count = message_count
+
+    conv_header: dict = {}
+    if read_cdb.has_table("composerHeaders"):
+        matched = None
+        for h in paths._build_global_headers_map(_cdb=read_cdb).get(ws_dir.name, []):
+            if h.get("composerId") == cid:
+                matched = h
+                break
+        if matched is None:
+            return False
+        conv_header = matched
+    else:
+        if cid not in paths.get_workspace_composer_ids(ws_dir / "state.vscdb"):
+            return False
+        conv_header = {}
+
+    local_data = read_cdb.get_json(f"composerData:{cid}")
+    if not isinstance(local_data, dict):
+        return False
+    if not (meta_count == 0 or bool(read_cdb.list_keys(f"bubbleId:{cid}:"))):
+        return False
+
+    local_count = db.get_conversation_message_count(
+        local_data, read_cdb.get_conv_header_chunks(cid)
+    )
+    local_updated_ms = max(
+        _coerce_timestamp_ms(conv_header.get("lastUpdatedAt")),
+        _coerce_timestamp_ms(conv_header.get("conversationCheckpointLastUpdatedAt")),
+        _coerce_timestamp_ms(local_data.get("lastUpdatedAt")),
+        _coerce_timestamp_ms(local_data.get("conversationCheckpointLastUpdatedAt")),
+    )
+
+    same_machine = meta.get("sourceMachine") == paths.get_machine_id()
+    if same_machine and local_count >= meta_count:
+        if "lastUpdatedAt" in meta and local_updated_ms >= _coerce_timestamp_ms(
+            meta.get("lastUpdatedAt")
+        ):
+            return True
+        if "lastUpdatedAt" not in meta:
+            exported_ms = _parse_iso_to_epoch_ms(meta.get("exportedAt"))
+            if exported_ms > 0 and local_updated_ms <= exported_ms + 2_000:
+                return True
+
+    if (
+        "lastUpdatedAt" in meta
+        and _coerce_timestamp_ms(meta.get("lastUpdatedAt")) > 0
+        and local_count == meta_count
+        and local_updated_ms == _coerce_timestamp_ms(meta.get("lastUpdatedAt"))
+    ):
+        return True
+
+    return False
+
+
+def import_projects_batch(
+    project_specs: list[tuple[Path, str]],
+    force: bool = False,
+    local_only: bool = False,
+) -> tuple[int, int, int]:
+    """Import snapshots for multiple projects with one shared global DB read.
+
+    Returns (success_count, failure_count, repos_processed).
+    """
+    if not force and is_cursor_running():
+        print(
+            "WARNING: Cursor is running. Close Cursor FIRST (Cmd+Q / quit),\n"
+            "then import, then reopen Cursor. If you import while Cursor is\n"
+            "running, Cursor will overwrite the sidebar registration on exit\n"
+            "and the imported chats will disappear.\n"
+            "Use --force to import anyway (not recommended).\n",
+            file=sys.stderr,
+        )
+        return 0, 0, 0
+
+    global_db_path = paths.get_global_db_path()
+    global_backed_up = False
+    backed_up_workspaces: set[Path] = set()
+    mutated_cids: set[str] = set()
+    total_success = 0
+    total_failure = 0
+    repos_processed = 0
+
+    def _make_before_mutate(cid: str):
+        def _ensure_backups(ws_dir: Path) -> None:
+            nonlocal global_backed_up
+            mutated_cids.add(cid)
+            if not global_backed_up and global_db_path.exists():
+                backup_path = db.backup_db(global_db_path)
+                print(f"Backed up global DB to {backup_path.name}")
+                global_backed_up = True
+            if ws_dir not in backed_up_workspaces:
+                ws_db_path = ws_dir / "state.vscdb"
+                if ws_db_path.exists():
+                    backup_path = db.backup_db(ws_db_path)
+                    print(f"Backed up workspace DB to {backup_path.name}")
+                backed_up_workspaces.add(ws_dir)
+
+        return _ensure_backups
+
+    try:
+        with contextlib.ExitStack() as stack:
+            read_cdb = None
+            if global_db_path.exists():
+                read_cdb = stack.enter_context(db.CursorDB(global_db_path))
+
+            for snapshot_dir, target_project_path in project_specs:
+                snapshot_files = list_snapshot_files(snapshot_dir)
+                if not snapshot_files:
+                    continue
+                repos_processed += 1
+                ws_dir = find_or_create_workspace(
+                    os.path.normpath(target_project_path),
+                    local_only=local_only,
+                )
+
+                for sf in snapshot_files:
+                    cid = _extract_composer_id_from_snapshot_path(sf)
+                    if (
+                        read_cdb is not None
+                        and cid not in mutated_cids
+                        and _can_fast_skip_snapshot(sf, ws_dir, read_cdb)
+                    ):
+                        print(f"  Skipped: {sf.name} — already up to date")
+                        total_success += 1
+                        continue
+
+                    if cid in mutated_cids:
+                        paths.invalidate_headers_cache()
+
+                    ok = import_snapshot(
+                        sf,
+                        target_project_path,
+                        target_workspace_dir=ws_dir,
+                        skip_backup=True,
+                        _on_before_mutate=_make_before_mutate(cid),
+                        _cdb=(
+                            read_cdb
+                            if (read_cdb is not None and cid not in mutated_cids)
+                            else None
+                        ),
+                    )
+                    if ok:
+                        total_success += 1
+                    else:
+                        total_failure += 1
+    finally:
+        if mutated_cids:
+            paths.invalidate_headers_cache()
+
+    return total_success, total_failure, repos_processed
 
 
 # ── Local workspace copy ───────────────────────────────────────────────

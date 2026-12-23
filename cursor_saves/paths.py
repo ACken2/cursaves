@@ -89,11 +89,16 @@ def _decode_ssh_host(host: str) -> str:
     return host
 
 
-def find_workspace_dirs_for_project(project_path: str) -> list[Path]:
+def find_workspace_dirs_for_project(
+    project_path: str, local_only: bool = False
+) -> list[Path]:
     """Find all workspace directories that map to a given project path.
 
     Scans workspace.json files in workspaceStorage/ to find matches.
     Returns list of workspace directory paths, newest first.
+
+    When local_only is True, only file:// workspaces are matched so SSH
+    vscode-remote:// workspaces that share the same path string are ignored.
     """
     ws_storage = get_workspace_storage_dir()
     if not ws_storage.exists():
@@ -118,6 +123,8 @@ def find_workspace_dirs_for_project(project_path: str) -> list[Path]:
                 # URL-decode common escapes
                 folder_path = folder_path.replace("%20", " ")
             elif folder_uri.startswith("vscode-remote://"):
+                if local_only:
+                    continue
                 # SSH remote workspace - extract the path portion
                 # Format: vscode-remote://ssh-remote%2B<host>/<path>
                 parts = folder_uri.split("/", 3)
@@ -136,6 +143,46 @@ def find_workspace_dirs_for_project(project_path: str) -> list[Path]:
     # Sort by modification time, newest first
     matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     return matches
+
+
+def find_git_repos(git_root: str | Path, max_depth: int = 2) -> list[Path]:
+    """Discover git repositories under git_root up to max_depth.
+
+    Does not call Path.resolve(), so bind-mount paths are preserved.
+    Stops descending once a directory (or worktree file) named .git is found.
+    Hidden directories and symlinks are skipped.
+    """
+    if max_depth < 0:
+        raise ValueError("max_depth must be >= 0")
+
+    root = Path(os.path.normpath(os.path.expanduser(str(git_root))))
+    if not root.exists() or not root.is_dir():
+        return []
+
+    found: list[Path] = []
+
+    def _walk(cur: Path, depth: int) -> None:
+        if (cur / ".git").exists():
+            found.append(cur)
+            return
+        if depth >= max_depth:
+            return
+        try:
+            entries = sorted(cur.iterdir(), key=lambda entry: entry.name)
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            try:
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+            except OSError:
+                continue
+            _walk(entry, depth + 1)
+
+    _walk(root, 0)
+    return found
 
 
 def find_transcript_dir(project_path: str) -> Optional[Path]:
@@ -244,30 +291,47 @@ def list_all_workspaces() -> list[dict]:
     return workspaces
 
 
-def get_global_composer_headers(include_subagents: bool = False) -> list[dict]:
+def _read_global_composer_headers(cdb, include_subagents: bool = False) -> list[dict]:
+    """Read composer headers from an already-open CursorDB handle."""
+    if cdb.has_table("composerHeaders"):
+        headers = cdb.get_composer_headers(include_subagents=include_subagents)
+        if headers:
+            return headers
+        if cdb.get_disk_kv("composer.composerHeaders.migratedToTable"):
+            return []
+    legacy = cdb.get_json("composer.composerHeaders", table="ItemTable")
+    if legacy and isinstance(legacy, dict):
+        return legacy.get("allComposers", [])
+    return []
+
+
+def get_global_composer_headers(
+    include_subagents: bool = False,
+    _cdb: Optional["db.CursorDB"] = None,
+) -> list[dict]:
     """Read the central composer headers from the global DB.
 
     On Cursor 3.32+/3.35+, reads the composerHeaders SQLite table.
     Falls back to ItemTable["composer.composerHeaders"] on pre-3.32 DBs.
 
     Returns an empty list if not present (pre-3.0 Cursor).
+
+    Pass an open CursorDB via _cdb to reuse the caller's handle without closing it.
     """
     from . import db
+
+    if _cdb is not None:
+        try:
+            return _read_global_composer_headers(_cdb, include_subagents=include_subagents)
+        except Exception:
+            return []
 
     global_db = get_global_db_path()
     if not global_db.exists():
         return []
     try:
         with db.CursorDB(global_db) as cdb:
-            if cdb.has_table("composerHeaders"):
-                headers = cdb.get_composer_headers(include_subagents=include_subagents)
-                if headers:
-                    return headers
-                if cdb.get_disk_kv("composer.composerHeaders.migratedToTable"):
-                    return []
-            legacy = cdb.get_json("composer.composerHeaders", table="ItemTable")
-            if legacy and isinstance(legacy, dict):
-                return legacy.get("allComposers", [])
+            return _read_global_composer_headers(cdb, include_subagents=include_subagents)
     except Exception:
         pass
     return []
@@ -276,19 +340,24 @@ def get_global_composer_headers(include_subagents: bool = False) -> list[dict]:
 _global_headers_cache: Optional[dict[str, list[dict]]] = None
 
 
-def _build_global_headers_map() -> dict[str, list[dict]]:
+def _build_global_headers_map(
+    _cdb: Optional["db.CursorDB"] = None,
+) -> dict[str, list[dict]]:
     """Build a workspace-hash → [composer header entries] map from the global index.
 
     Returns a dict keyed by workspace directory hash (workspaceIdentifier.id).
     Each value is a list of composer header dicts for that workspace.
     Cached for the lifetime of the process.
+
+    Pass an open CursorDB via _cdb to satisfy a cache miss from the caller's
+    handle instead of opening a new temp DB copy.
     """
     global _global_headers_cache
     if _global_headers_cache is not None:
         return _global_headers_cache
 
     result: dict[str, list[dict]] = {}
-    for entry in get_global_composer_headers():
+    for entry in get_global_composer_headers(_cdb=_cdb):
         ws_id = (entry.get("workspaceIdentifier") or {}).get("id") or entry.get("workspaceId") or ""
         if ws_id:
             result.setdefault(ws_id, []).append(entry)

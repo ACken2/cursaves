@@ -1,0 +1,1199 @@
+"""Tests for --incremental push and --git-root batch push/pull."""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import io
+import json
+import os
+import sqlite3
+import subprocess
+import tempfile
+import time
+import unittest
+from argparse import Namespace
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from cursor_saves import cli, db, export, importer, paths
+
+
+COMPOSER_HEADERS_DDL = """
+CREATE TABLE composerHeaders (
+    composerId TEXT PRIMARY KEY,
+    workspaceId TEXT,
+    createdAt INTEGER,
+    lastUpdatedAt INTEGER,
+    isArchived INTEGER,
+    isSubagent INTEGER,
+    recency INTEGER,
+    checkpointAt INTEGER,
+    subagentTypeName TEXT,
+    value TEXT
+);
+"""
+
+
+def _connect(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE, value BLOB)")
+    conn.execute("CREATE TABLE IF NOT EXISTS cursorDiskKV (key TEXT UNIQUE, value BLOB)")
+    return conn
+
+
+def create_cursor_335_db(db_path: Path) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = _connect(db_path)
+    conn.executescript(COMPOSER_HEADERS_DDL)
+    conn.execute(
+        "INSERT OR REPLACE INTO cursorDiskKV (key, value) VALUES (?, ?)",
+        ("composer.composerHeaders.migratedToTable", "1"),
+    )
+    conn.commit()
+    conn.close()
+
+
+def create_workspace_db(db_path: Path, selected_ids: list[str] | None = None) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = _connect(db_path)
+    payload = {
+        "selectedComposerIds": list(selected_ids or []),
+        "hasMigratedComposerData": True,
+        "hasMigratedMultipleComposers": True,
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)",
+        ("composer.composerData", json.dumps(payload, separators=(",", ":"))),
+    )
+    conn.commit()
+    conn.close()
+
+
+def put_kv(db_path: Path, key: str, value, table: str = "cursorDiskKV") -> None:
+    conn = sqlite3.connect(str(db_path))
+    raw = value if isinstance(value, (str, bytes)) else json.dumps(value, separators=(",", ":"))
+    conn.execute(
+        f"INSERT OR REPLACE INTO {table} (key, value) VALUES (?, ?)",
+        (key, raw),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_kv(db_path: Path, key: str, table: str = "cursorDiskKV"):
+    conn = sqlite3.connect(str(db_path))
+    row = conn.execute(f"SELECT value FROM {table} WHERE key = ?", (key,)).fetchone()
+    conn.close()
+    if row is None:
+        return None
+    val = row[0]
+    if isinstance(val, bytes):
+        val = val.decode("utf-8")
+    try:
+        return json.loads(val)
+    except (json.JSONDecodeError, TypeError):
+        return val
+
+
+def insert_composer_header_row(
+    db_path: Path,
+    composer_id: str,
+    workspace_id: str,
+    entry: dict,
+    *,
+    created_at=None,
+    last_updated_at=None,
+) -> None:
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO composerHeaders (
+            composerId, workspaceId, createdAt, lastUpdatedAt, isArchived,
+            isSubagent, recency, checkpointAt, subagentTypeName, value
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            composer_id,
+            workspace_id,
+            created_at,
+            last_updated_at,
+            0,
+            0,
+            last_updated_at or created_at or 0,
+            None,
+            "",
+            json.dumps(entry, separators=(",", ":")),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+def fetch_composer_header_row(db_path: Path, composer_id: str) -> dict | None:
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    row = conn.execute(
+        "SELECT * FROM composerHeaders WHERE composerId = ?", (composer_id,)
+    ).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def linux_workspace_id(project_path: str) -> str:
+    norm_path = os.path.normpath(project_path)
+    st = os.stat(norm_path)
+    return hashlib.md5((norm_path + str(st.st_ino)).encode("utf-8")).hexdigest()
+
+
+def make_workspace(
+    ws_storage: Path,
+    ws_id: str,
+    project_path: str,
+    selected_ids=None,
+    folder_uri: str | None = None,
+) -> Path:
+    ws_dir = ws_storage / ws_id
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    uri = folder_uri or ("file://" + os.path.normpath(project_path))
+    (ws_dir / "workspace.json").write_text(json.dumps({"folder": uri}))
+    create_workspace_db(ws_dir / "state.vscdb", selected_ids=selected_ids)
+    return ws_dir
+
+
+def header_chunk(bubble_ids: list[str]) -> list[dict]:
+    return [
+        {"bubbleId": bid, "type": 1, "createdAt": 1000 + i}
+        for i, bid in enumerate(bubble_ids)
+    ]
+
+
+def init_git_repo(path: Path, remote: str | None = None, git_as_file: bool = False) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    if git_as_file:
+        (path / ".git").write_text("gitdir: /tmp/fake-worktree\n")
+        return path
+    subprocess.run(
+        ["git", "init", "-b", "main"],
+        cwd=str(path),
+        capture_output=True,
+        check=True,
+    )
+    if remote:
+        subprocess.run(
+            ["git", "remote", "add", "origin", remote],
+            cwd=str(path),
+            capture_output=True,
+            check=True,
+        )
+    return path
+
+
+def list_cursaves_tmp_dirs() -> set[str]:
+    tmp = Path(tempfile.gettempdir())
+    return {p.name for p in tmp.glob("cursaves-*") if p.is_dir()}
+
+
+def snapshot_archive_state(project_dir: Path) -> dict[str, tuple[int, bytes]]:
+    state = {}
+    if not project_dir.exists():
+        return state
+    for path in sorted(project_dir.iterdir()):
+        if path.is_file() and not path.name.endswith(".meta.json"):
+            state[path.name] = (path.stat().st_mtime_ns, path.read_bytes())
+    return state
+
+
+class FakeBackend:
+    def __init__(self, has_remote: bool = True):
+        self._has_remote = has_remote
+        self.pull_calls = 0
+        self.push_calls = 0
+        self.pull_hook = None
+
+    def has_remote(self) -> bool:
+        return self._has_remote
+
+    def pull(self, snapshots_dir: Path) -> bool:
+        self.pull_calls += 1
+        if self.pull_hook is not None:
+            self.pull_hook(snapshots_dir)
+        return True
+
+    def push(self, snapshots_dir: Path) -> bool:
+        self.push_calls += 1
+        return True
+
+    def is_initialized(self) -> bool:
+        return True
+
+
+class IncrementalGitRootTestCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.user_dir = self.root / "Cursor" / "User"
+        self.global_db = self.user_dir / "globalStorage" / "state.vscdb"
+        self.ws_storage = self.user_dir / "workspaceStorage"
+        self.ws_storage.mkdir(parents=True)
+        self.sync_dir = self.root / "cursaves-sync"
+        self.snapshots_dir = self.sync_dir / "snapshots"
+        self.snapshots_dir.mkdir(parents=True)
+        self.project_dir = self.root / "project"
+        self.project_dir.mkdir()
+        self.project_path = str(self.project_dir)
+        self.backend = FakeBackend(has_remote=True)
+        self.machine_id = "test-machine"
+
+        self._patches = [
+            patch.object(paths, "get_global_db_path", return_value=self.global_db),
+            patch.object(paths, "get_workspace_storage_dir", return_value=self.ws_storage),
+            patch.object(paths, "get_snapshots_dir", return_value=self.snapshots_dir),
+            patch.object(paths, "get_sync_dir", return_value=self.sync_dir),
+            patch.object(paths, "is_sync_repo_initialized", return_value=True),
+            patch.object(paths, "get_machine_id", return_value=self.machine_id),
+            patch.object(cli, "get_backend", return_value=self.backend),
+        ]
+        for p in self._patches:
+            p.start()
+        paths.invalidate_headers_cache()
+        create_cursor_335_db(self.global_db)
+
+    def tearDown(self):
+        paths.invalidate_headers_cache()
+        for p in self._patches:
+            p.stop()
+        self._tmp.cleanup()
+
+    def _push_args(self, **overrides) -> Namespace:
+        data = dict(
+            git_root=None,
+            max_depth=None,
+            ahead=False,
+            incremental=False,
+            select=False,
+            all_chats=True,
+            project=self.project_path,
+            workspace=None,
+        )
+        data.update(overrides)
+        return Namespace(**data)
+
+    def _pull_args(self, **overrides) -> Namespace:
+        data = dict(
+            git_root=None,
+            max_depth=None,
+            select=False,
+            force=True,
+            reload=False,
+            project=self.project_path,
+            workspace=None,
+        )
+        data.update(overrides)
+        return Namespace(**data)
+
+    def _seed_chat(
+        self,
+        composer_id: str,
+        ws_id: str,
+        project_path: str,
+        *,
+        name: str = "Chat",
+        bubble_ids: list[str] | None = None,
+        last_updated_at: int | None = 1_700_000_000_000,
+        checkpoint_at: int | None = None,
+        created_at: int = 1_699_000_000_000,
+    ) -> Path:
+        bubble_ids = bubble_ids if bubble_ids is not None else ["b1", "b2"]
+        ws_dir = self.ws_storage / ws_id
+        if not ws_dir.exists():
+            make_workspace(
+                self.ws_storage, ws_id, project_path, selected_ids=[composer_id]
+            )
+        else:
+            ws_db = ws_dir / "state.vscdb"
+            data = get_kv(ws_db, "composer.composerData", table="ItemTable") or {
+                "selectedComposerIds": [],
+                "hasMigratedComposerData": True,
+                "hasMigratedMultipleComposers": True,
+            }
+            selected = list(data.get("selectedComposerIds") or [])
+            if composer_id not in selected:
+                selected.append(composer_id)
+            data["selectedComposerIds"] = selected
+            put_kv(ws_db, "composer.composerData", data, table="ItemTable")
+
+        entry = {
+            "composerId": composer_id,
+            "name": name,
+            "createdAt": created_at,
+            "workspaceIdentifier": {"id": ws_id},
+        }
+        if last_updated_at is not None:
+            entry["lastUpdatedAt"] = last_updated_at
+        if checkpoint_at is not None:
+            entry["conversationCheckpointLastUpdatedAt"] = checkpoint_at
+        insert_composer_header_row(
+            self.global_db,
+            composer_id,
+            ws_id,
+            entry,
+            created_at=created_at,
+            last_updated_at=last_updated_at,
+        )
+        composer_data = {
+            "composerId": composer_id,
+            "name": name,
+            "createdAt": created_at,
+            "fullConversationHeadersOnly": [
+                {"bubbleId": bid, "type": 1} for bid in bubble_ids
+            ],
+            "unifiedMode": "agent",
+        }
+        if last_updated_at is not None:
+            composer_data["lastUpdatedAt"] = last_updated_at
+        if checkpoint_at is not None:
+            composer_data["conversationCheckpointLastUpdatedAt"] = checkpoint_at
+        put_kv(self.global_db, f"composerData:{composer_id}", composer_data)
+        if bubble_ids:
+            put_kv(
+                self.global_db,
+                f"composerConvHeaders:{composer_id}:000000",
+                header_chunk(bubble_ids),
+            )
+            for bid in bubble_ids:
+                put_kv(
+                    self.global_db,
+                    f"bubbleId:{composer_id}:{bid}",
+                    {"bubbleId": bid, "text": f"msg {bid}"},
+                )
+        paths.invalidate_headers_cache()
+        return self.ws_storage / ws_id
+
+    def _export_chat(self, project_path: str, composer_id: str, header_ts: int | None = None):
+        snapshot = export.export_conversation(project_path, composer_id)
+        self.assertIsNotNone(snapshot)
+        return export.save_snapshot(
+            snapshot, self.snapshots_dir, header_last_updated_at=header_ts
+        )
+
+    def _project_snap_dir(self, project_path: str) -> Path:
+        return self.snapshots_dir / paths.get_project_identifier(project_path)
+
+    def _count_global_opens(self):
+        opens = []
+        orig_init = db.CursorDB.__init__
+
+        def counting_init(cdb_self, db_path):
+            opens.append(Path(db_path))
+            orig_init(cdb_self, db_path)
+
+        return opens, counting_init
+
+    def _write_snapshot_files(
+        self,
+        project_id: str,
+        composer_id: str,
+        snapshot: dict,
+        meta: dict,
+    ) -> Path:
+        project_dir = self.snapshots_dir / project_id
+        project_dir.mkdir(parents=True, exist_ok=True)
+        raw = json.dumps(snapshot, ensure_ascii=False).encode("utf-8")
+        buf = io.BytesIO()
+        with gzip.GzipFile(fileobj=buf, mode="wb") as gz:
+            gz.write(raw)
+        snap_path = project_dir / f"{composer_id}.json.gz"
+        snap_path.write_bytes(buf.getvalue())
+        (project_dir / f"{composer_id}.meta.json").write_text(json.dumps(meta, indent=2))
+        return snap_path
+
+
+class TestFindGitReposAndHeadersCache(IncrementalGitRootTestCase):
+    def test_find_git_repos_bounds_hidden_symlink_and_gitfile(self):
+        git_root = self.root / "repos"
+        depth1 = init_git_repo(git_root / "repo-a")
+        depth2 = init_git_repo(git_root / "group" / "repo-b")
+        gitfile_repo = init_git_repo(git_root / "repo-file", git_as_file=True)
+        init_git_repo(git_root / "group" / "nested" / "repo-deep")
+        hidden = git_root / ".hidden" / "secret-repo"
+        init_git_repo(hidden)
+        target = self.root / "outside-repo"
+        init_git_repo(target)
+        (git_root / "link-repo").symlink_to(target)
+
+        found = paths.find_git_repos(git_root, max_depth=2)
+        found_set = {p.resolve() for p in found}
+        self.assertIn(depth1.resolve(), found_set)
+        self.assertIn(depth2.resolve(), found_set)
+        self.assertIn(gitfile_repo.resolve(), found_set)
+        self.assertNotIn((git_root / "group" / "nested" / "repo-deep").resolve(), found_set)
+        self.assertNotIn(hidden.resolve(), found_set)
+        self.assertNotIn((git_root / "link-repo").resolve(), found_set)
+        self.assertEqual(found, sorted(found, key=lambda p: str(p)))
+
+        with self.assertRaises(ValueError):
+            paths.find_git_repos(git_root, max_depth=-1)
+        self.assertEqual(paths.find_git_repos(self.root / "missing"), [])
+
+    def test_local_only_skips_ssh_workspace(self):
+        ws_local = make_workspace(self.ws_storage, "wslocal000000000000000000000001", self.project_path)
+        make_workspace(
+            self.ws_storage,
+            "wsssh00000000000000000000000001",
+            self.project_path,
+            folder_uri=f"vscode-remote://ssh-remote%2Bcore{os.path.normpath(self.project_path)}",
+        )
+        all_matches = paths.find_workspace_dirs_for_project(self.project_path)
+        local_matches = paths.find_workspace_dirs_for_project(
+            self.project_path, local_only=True
+        )
+        self.assertEqual(len(all_matches), 2)
+        self.assertEqual(local_matches, [ws_local])
+
+    def test_headers_map_checks_cache_before_cdb(self):
+        ws_id = "wscache000000000000000000000001"
+        chat_id = "11111111-1111-1111-1111-111111111111"
+        self._seed_chat(chat_id, ws_id, self.project_path)
+        paths.invalidate_headers_cache()
+
+        calls = {"n": 0}
+        orig = paths.get_global_composer_headers
+
+        def wrapped(*args, **kwargs):
+            calls["n"] += 1
+            return orig(*args, **kwargs)
+
+        with db.CursorDB(self.global_db) as cdb:
+            with patch.object(paths, "get_global_composer_headers", side_effect=wrapped):
+                first = paths._build_global_headers_map(_cdb=cdb)
+                second = paths._build_global_headers_map(_cdb=cdb)
+        self.assertEqual(calls["n"], 1)
+        self.assertIs(first, second)
+        self.assertIn(chat_id, {h.get("composerId") for h in first.get(ws_id, [])})
+
+
+class TestBackwardsCompatiblePush(IncrementalGitRootTestCase):
+    def test_push_all_without_incremental_always_reexports(self):
+        ws_id = "wscompat00000000000000000000001"
+        chat_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        self._seed_chat(chat_id, ws_id, self.project_path)
+        self._export_chat(self.project_path, chat_id)
+        snap_dir = self._project_snap_dir(self.project_path)
+        before = snapshot_archive_state(snap_dir)
+        time.sleep(0.02)
+
+        with patch("sys.stdout"), patch("sys.stderr"):
+            cli.cmd_push(self._push_args(all_chats=True, incremental=False))
+
+        after = snapshot_archive_state(snap_dir)
+        self.assertTrue(after)
+        self.assertNotEqual(before[f"{chat_id}.json.gz"][1], after[f"{chat_id}.json.gz"][1])
+        self.assertGreaterEqual(self.backend.pull_calls, 1)
+
+
+class TestIdleFastPath(IncrementalGitRootTestCase):
+    def _prepare_idle_project(self):
+        ws_id = "wsidle0000000000000000000000001"
+        chat_id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        draft_id = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+        ws_dir = self._seed_chat(chat_id, ws_id, self.project_path, last_updated_at=1_700_000_000_100)
+        self._seed_chat(
+            draft_id,
+            ws_id,
+            self.project_path,
+            name="",
+            bubble_ids=[],
+            last_updated_at=None,
+        )
+        self._export_chat(self.project_path, chat_id, header_ts=1_700_000_000_100)
+        return chat_id, draft_id, ws_dir
+
+    def test_single_project_idle_skips_rewrite_and_leaks_no_temp_dirs(self):
+        chat_id, _draft_id, _ws = self._prepare_idle_project()
+        snap_dir = self._project_snap_dir(self.project_path)
+        before = snapshot_archive_state(snap_dir)
+        tmp_before = list_cursaves_tmp_dirs()
+        opens, counting_init = self._count_global_opens()
+
+        with patch.object(db.CursorDB, "__init__", counting_init), patch("sys.stdout"), patch("sys.stderr"):
+            cli.cmd_push(self._push_args(incremental=True, all_chats=True))
+
+        after = snapshot_archive_state(snap_dir)
+        self.assertEqual(before, after)
+        self.assertEqual(self.backend.pull_calls, 0)
+        self.assertEqual(self.backend.push_calls, 0)
+        global_opens = [p for p in opens if Path(p) == self.global_db]
+        self.assertLessEqual(len(global_opens), 1)
+        self.assertEqual(list_cursaves_tmp_dirs() - tmp_before, set())
+        meta = json.loads((snap_dir / f"{chat_id}.meta.json").read_text())
+        self.assertIn("lastUpdatedAt", meta)
+
+    def test_git_root_idle_skips_rewrite_and_leaks_no_temp_dirs(self):
+        git_root = self.root / "gitroot-idle"
+        repo = init_git_repo(git_root / "idle-repo")
+        repo_path = str(repo)
+        ws_id = "wsidlegit0000000000000000000001"
+        chat_id = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+        self._seed_chat(chat_id, ws_id, repo_path, last_updated_at=1_700_000_000_200)
+        self._export_chat(repo_path, chat_id, header_ts=1_700_000_000_200)
+        snap_dir = self._project_snap_dir(repo_path)
+        before = snapshot_archive_state(snap_dir)
+        tmp_before = list_cursaves_tmp_dirs()
+        opens, counting_init = self._count_global_opens()
+
+        with patch.object(db.CursorDB, "__init__", counting_init), patch("sys.stdout"), patch("sys.stderr"):
+            cli.cmd_push(
+                self._push_args(
+                    incremental=True,
+                    all_chats=True,
+                    git_root=str(git_root),
+                    project=None,
+                )
+            )
+
+        self.assertEqual(before, snapshot_archive_state(snap_dir))
+        self.assertEqual(self.backend.pull_calls, 0)
+        self.assertEqual(self.backend.push_calls, 0)
+        global_opens = [p for p in opens if Path(p) == self.global_db]
+        self.assertLessEqual(len(global_opens), 1)
+        self.assertEqual(list_cursaves_tmp_dirs() - tmp_before, set())
+
+
+class TestIncrementalDirtyTriggers(IncrementalGitRootTestCase):
+    def test_never_pushed_and_missing_archive_and_local_ahead(self):
+        ws_id = "wsdirty000000000000000000000001"
+        new_id = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
+        missing_id = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+        ahead_id = "12121212-1212-1212-1212-121212121212"
+        self._seed_chat(new_id, ws_id, self.project_path, name="New chat")
+        self._seed_chat(missing_id, ws_id, self.project_path, name="Missing archive")
+        self._export_chat(self.project_path, missing_id)
+        snap_dir = self._project_snap_dir(self.project_path)
+        (snap_dir / f"{missing_id}.json.gz").unlink()
+
+        self._seed_chat(
+            ahead_id,
+            ws_id,
+            self.project_path,
+            name="Ahead chat",
+            bubble_ids=["b1"],
+        )
+        self._export_chat(self.project_path, ahead_id)
+        self._seed_chat(
+            ahead_id,
+            ws_id,
+            self.project_path,
+            name="Ahead chat",
+            bubble_ids=["b1", "b2"],
+            last_updated_at=1_700_000_000_300,
+        )
+
+        with patch("sys.stdout"), patch("sys.stderr"):
+            cli.cmd_push(self._push_args(incremental=True, all_chats=True))
+
+        self.assertTrue((snap_dir / f"{new_id}.json.gz").exists())
+        self.assertTrue((snap_dir / f"{missing_id}.json.gz").exists())
+        meta = json.loads((snap_dir / f"{ahead_id}.meta.json").read_text())
+        self.assertEqual(meta["messageCount"], 2)
+        self.assertEqual(self.backend.push_calls, 1)
+
+    def test_timestamp_update_and_header_newer_than_composer_data(self):
+        ws_id = "wsupdate00000000000000000000001"
+        chat_id = "13131313-1313-1313-1313-131313131313"
+        self._seed_chat(
+            chat_id,
+            ws_id,
+            self.project_path,
+            last_updated_at=1_700_000_000_000,
+        )
+        self._export_chat(self.project_path, chat_id, header_ts=1_700_000_000_000)
+
+        # conv_header.lastUpdatedAt newer than composerData.lastUpdatedAt
+        self._seed_chat(
+            chat_id,
+            ws_id,
+            self.project_path,
+            last_updated_at=1_700_000_000_000,
+        )
+        entry = {
+            "composerId": chat_id,
+            "name": "Chat",
+            "createdAt": 1_699_000_000_000,
+            "lastUpdatedAt": 1_700_000_500_000,
+            "workspaceIdentifier": {"id": ws_id},
+        }
+        insert_composer_header_row(
+            self.global_db,
+            chat_id,
+            ws_id,
+            entry,
+            created_at=1_699_000_000_000,
+            last_updated_at=1_700_000_500_000,
+        )
+        paths.invalidate_headers_cache()
+
+        with patch("sys.stdout"), patch("sys.stderr"):
+            cli.cmd_push(self._push_args(incremental=True, all_chats=True))
+
+        snap_dir = self._project_snap_dir(self.project_path)
+        meta = json.loads((snap_dir / f"{chat_id}.meta.json").read_text())
+        self.assertEqual(meta["lastUpdatedAt"], 1_700_000_500_000)
+        before = snapshot_archive_state(snap_dir)
+        self.backend.pull_calls = 0
+        self.backend.push_calls = 0
+
+        with patch("sys.stdout"), patch("sys.stderr"):
+            cli.cmd_push(self._push_args(incremental=True, all_chats=True))
+
+        self.assertEqual(before, snapshot_archive_state(snap_dir))
+        self.assertEqual(self.backend.pull_calls, 0)
+        self.assertEqual(self.backend.push_calls, 0)
+
+    def test_last_updated_none_detects_immediate_update(self):
+        ws_id = "wsnullts00000000000000000000001"
+        chat_id = "14141414-1414-1414-1414-141414141414"
+        self._seed_chat(
+            chat_id,
+            ws_id,
+            self.project_path,
+            last_updated_at=None,
+        )
+        self._export_chat(self.project_path, chat_id)
+        snap_dir = self._project_snap_dir(self.project_path)
+        meta_path = snap_dir / f"{chat_id}.meta.json"
+        meta = json.loads(meta_path.read_text())
+        self.assertIn("lastUpdatedAt", meta)
+        self.assertIsNone(meta["lastUpdatedAt"])
+
+        now_ms = int(time.time() * 1000)
+        self._seed_chat(
+            chat_id,
+            ws_id,
+            self.project_path,
+            last_updated_at=now_ms,
+        )
+        with db.CursorDB(self.global_db) as cdb:
+            dirty, reason = importer.evaluate_conversation_dirty(
+                chat_id, snap_dir, cdb, conv_header={"lastUpdatedAt": now_ms, "name": "Chat"}
+            )
+        self.assertTrue(dirty)
+        self.assertEqual(reason, "updated")
+
+        with patch("sys.stdout"), patch("sys.stderr"):
+            cli.cmd_push(self._push_args(incremental=True, all_chats=True))
+        meta_after = json.loads(meta_path.read_text())
+        self.assertEqual(meta_after["lastUpdatedAt"], now_ms)
+
+    def test_legacy_meta_uses_exported_at_fallback(self):
+        ws_id = "wslegacy00000000000000000000001"
+        chat_id = "15151515-1515-1515-1515-151515151515"
+        exported_ms = 1_700_000_000_000
+        local_updated = exported_ms + 5_000
+        self._seed_chat(
+            chat_id,
+            ws_id,
+            self.project_path,
+            last_updated_at=local_updated,
+        )
+        self._export_chat(self.project_path, chat_id, header_ts=local_updated)
+        snap_dir = self._project_snap_dir(self.project_path)
+        meta_path = snap_dir / f"{chat_id}.meta.json"
+        meta = json.loads(meta_path.read_text())
+        meta.pop("lastUpdatedAt", None)
+        meta["exportedAt"] = datetime.fromtimestamp(
+            exported_ms / 1000, tz=timezone.utc
+        ).isoformat()
+        meta_path.write_text(json.dumps(meta, indent=2))
+
+        with db.CursorDB(self.global_db) as cdb:
+            dirty, reason = importer.evaluate_conversation_dirty(
+                chat_id,
+                snap_dir,
+                cdb,
+                conv_header={"lastUpdatedAt": local_updated, "name": "Chat"},
+                now_ms=local_updated + 1_000,
+            )
+        self.assertTrue(dirty)
+        self.assertEqual(reason, "updated")
+
+        # Too soon after export: not dirty
+        self._seed_chat(
+            chat_id,
+            ws_id,
+            self.project_path,
+            last_updated_at=exported_ms + 500,
+        )
+        with db.CursorDB(self.global_db) as cdb:
+            dirty_soon, reason_soon = importer.evaluate_conversation_dirty(
+                chat_id,
+                snap_dir,
+                cdb,
+                conv_header={"lastUpdatedAt": exported_ms + 500, "name": "Chat"},
+                now_ms=exported_ms + 1_000,
+            )
+        self.assertFalse(dirty_soon)
+        self.assertEqual(reason_soon, "up_to_date")
+
+    def test_corrupt_message_count_treated_as_corrupt_meta(self):
+        ws_id = "wscorrupt0000000000000000000001"
+        chat_id = "15161516-1516-1516-1516-151615161516"
+        self._seed_chat(chat_id, ws_id, self.project_path, name="Corrupt meta chat")
+        self._export_chat(self.project_path, chat_id)
+        snap_dir = self._project_snap_dir(self.project_path)
+        meta_path = snap_dir / f"{chat_id}.meta.json"
+        orig_meta = json.loads(meta_path.read_text())
+
+        for bad_count in ("abc", ["x"], True, False, -1, None):
+            bad_meta = dict(orig_meta)
+            bad_meta["messageCount"] = bad_count
+            meta_path.write_text(json.dumps(bad_meta, indent=2))
+            with db.CursorDB(self.global_db) as cdb:
+                dirty, reason = importer.evaluate_conversation_dirty(
+                    chat_id, snap_dir, cdb, conv_header={"name": "Corrupt meta chat"}
+                )
+            self.assertTrue(dirty, f"Expected dirty for messageCount={bad_count!r}")
+            self.assertEqual(reason, "corrupt_meta", f"Expected corrupt_meta for {bad_count!r}")
+
+        # Verify cmd_push --incremental repairs corrupt meta without crashing.
+        with patch("sys.stdout"), patch("sys.stderr"):
+            cli.cmd_push(self._push_args(incremental=True, all_chats=True))
+        repaired = json.loads(meta_path.read_text())
+        self.assertEqual(repaired["messageCount"], 2)
+        self.assertEqual(self.backend.push_calls, 1)
+
+
+class TestBehindRemoteSafety(IncrementalGitRootTestCase):
+    def test_local_behind_is_not_exported(self):
+        ws_id = "wsbehind00000000000000000000001"
+        chat_id = "16161616-1616-1616-1616-161616161616"
+        self._seed_chat(
+            chat_id,
+            ws_id,
+            self.project_path,
+            bubble_ids=["b1"],
+            last_updated_at=1_700_000_000_000,
+        )
+        self._export_chat(self.project_path, chat_id)
+        snap_dir = self._project_snap_dir(self.project_path)
+        meta_path = snap_dir / f"{chat_id}.meta.json"
+        meta = json.loads(meta_path.read_text())
+        meta["messageCount"] = 5
+        meta_path.write_text(json.dumps(meta, indent=2))
+        before = snapshot_archive_state(snap_dir)
+
+        with patch("sys.stdout"), patch("sys.stderr"):
+            cli.cmd_push(self._push_args(incremental=True, all_chats=True))
+
+        self.assertEqual(before, snapshot_archive_state(snap_dir))
+        self.assertEqual(self.backend.push_calls, 0)
+
+    def test_post_pull_recheck_skips_when_remote_is_newer(self):
+        ws_id = "wspostpull000000000000000000001"
+        chat_id = "17171717-1717-1717-1717-171717171717"
+        self._seed_chat(
+            chat_id,
+            ws_id,
+            self.project_path,
+            bubble_ids=["b1"],
+            last_updated_at=1_700_000_000_000,
+        )
+        self._export_chat(self.project_path, chat_id)
+        snap_dir = self._project_snap_dir(self.project_path)
+
+        # Make local dirty so pull happens.
+        self._seed_chat(
+            chat_id,
+            ws_id,
+            self.project_path,
+            bubble_ids=["b1", "b2"],
+            last_updated_at=1_700_000_100_000,
+        )
+
+        def pull_hook(_snapshots_dir):
+            meta_path = snap_dir / f"{chat_id}.meta.json"
+            meta = json.loads(meta_path.read_text())
+            meta["messageCount"] = 9
+            meta["lastUpdatedAt"] = 1_700_000_200_000
+            meta_path.write_text(json.dumps(meta, indent=2))
+
+        self.backend.pull_hook = pull_hook
+        before_gz = (snap_dir / f"{chat_id}.json.gz").read_bytes()
+
+        with patch("sys.stdout"), patch("sys.stderr"):
+            cli.cmd_push(self._push_args(incremental=True, all_chats=True))
+
+        self.assertEqual(self.backend.pull_calls, 1)
+        self.assertEqual(self.backend.push_calls, 0)
+        self.assertEqual((snap_dir / f"{chat_id}.json.gz").read_bytes(), before_gz)
+
+
+class TestGitRootBatchPush(IncrementalGitRootTestCase):
+    def test_multi_repo_single_push_ignores_ssh_and_depth(self):
+        git_root = self.root / "batch-root"
+        repo_a = init_git_repo(git_root / "repo-a", remote="git@github.com:acme/repo-a.git")
+        repo_b = init_git_repo(git_root / "group" / "repo-b", remote="git@github.com:acme/repo-b.git")
+        repo_c = init_git_repo(git_root / "repo-c", remote="git@github.com:acme/repo-c.git")
+        init_git_repo(git_root / "group" / "nested" / "repo-deep")
+        hidden = git_root / ".hidden" / "secret"
+        init_git_repo(hidden)
+        outside = self.root / "outside"
+        init_git_repo(outside)
+        (git_root / "link").symlink_to(outside)
+
+        chat_a = "18181818-1818-1818-1818-181818181818"
+        chat_b = "19191919-1919-1919-1919-191919191919"
+        chat_c = "20202020-2020-2020-2020-202020202020"
+        self._seed_chat(chat_a, "wsrepoa000000000000000000000001", str(repo_a), name="A")
+        self._seed_chat(chat_b, "wsrepob000000000000000000000001", str(repo_b), name="B")
+        self._seed_chat(
+            chat_c,
+            "wsrepoc000000000000000000000001",
+            str(repo_c),
+            name="C",
+            last_updated_at=1_700_000_000_000,
+        )
+        self._export_chat(str(repo_c), chat_c, header_ts=1_700_000_000_000)
+        snap_c = self._project_snap_dir(str(repo_c))
+        before_c = snapshot_archive_state(snap_c)
+
+        chat_ssh = "20212021-2021-2021-2021-202120212021"
+        make_workspace(
+            self.ws_storage,
+            "wssshrepoa000000000000000000001",
+            str(repo_a),
+            folder_uri=f"vscode-remote://ssh-remote%2Bcore{os.path.normpath(str(repo_a))}",
+        )
+        self._seed_chat(
+            chat_ssh,
+            "wssshrepoa000000000000000000001",
+            str(repo_a),
+            name="SSH-only dirty chat",
+        )
+
+        opens, counting_init = self._count_global_opens()
+        header_calls = {"n": 0}
+        orig = paths.get_global_composer_headers
+
+        def wrapped(*args, **kwargs):
+            header_calls["n"] += 1
+            return orig(*args, **kwargs)
+
+        with patch.object(db.CursorDB, "__init__", counting_init), patch.object(
+            paths, "get_global_composer_headers", side_effect=wrapped
+        ), patch("sys.stdout"), patch("sys.stderr"):
+            cli.cmd_push(
+                self._push_args(
+                    git_root=str(git_root),
+                    max_depth=2,
+                    incremental=True,
+                    all_chats=True,
+                    project=None,
+                )
+            )
+
+        snap_a = self._project_snap_dir(str(repo_a))
+        snap_b = self._project_snap_dir(str(repo_b))
+        self.assertTrue((snap_a / f"{chat_a}.json.gz").exists())
+        self.assertFalse((snap_a / f"{chat_ssh}.json.gz").exists())
+        self.assertTrue((snap_b / f"{chat_b}.json.gz").exists())
+        self.assertEqual(snapshot_archive_state(snap_c), before_c)
+        self.assertEqual(self.backend.push_calls, 1)
+        global_opens = [p for p in opens if Path(p) == self.global_db]
+        self.assertEqual(len(global_opens), 1)
+        self.assertEqual(header_calls["n"], 1)
+        self.assertFalse((self.snapshots_dir / "repo-deep").exists())
+
+
+class TestGitRootBatchPull(IncrementalGitRootTestCase):
+    def _snapshot_for(
+        self,
+        composer_id: str,
+        project_path: str,
+        *,
+        name: str = "Imported",
+        bubble_ids: list[str] | None = None,
+        last_updated_at: int = 1_700_000_000_000,
+        source_machine: str = "remote-machine",
+    ) -> tuple[dict, dict]:
+        bubble_ids = bubble_ids or ["b1", "b2"]
+        snapshot = {
+            "version": 3,
+            "exportedAt": "2026-01-01T00:00:00+00:00",
+            "sourceMachine": source_machine,
+            "sourceProjectPath": os.path.normpath(project_path),
+            "projectIdentifier": paths.get_project_identifier(project_path),
+            "composerId": composer_id,
+            "composerData": {
+                "composerId": composer_id,
+                "name": name,
+                "createdAt": 1_699_000_000_000,
+                "lastUpdatedAt": last_updated_at,
+                "fullConversationHeadersOnly": [
+                    {"bubbleId": bid, "type": 1} for bid in bubble_ids
+                ],
+                "unifiedMode": "agent",
+            },
+            "contentBlobs": {},
+            "bubbleEntries": {
+                bid: {"text": f"msg {bid}", "bubbleId": bid} for bid in bubble_ids
+            },
+            "checkpoints": {},
+            "agentBlobs": {},
+            "messageContexts": {},
+            "convHeaders": {"000000": header_chunk(bubble_ids)},
+        }
+        meta = {
+            "composerId": composer_id,
+            "name": name,
+            "messageCount": len(bubble_ids),
+            "exportedAt": snapshot["exportedAt"],
+            "sourceMachine": source_machine,
+            "sourceProjectPath": snapshot["sourceProjectPath"],
+            "projectIdentifier": snapshot["projectIdentifier"],
+            "version": 3,
+            "shardCount": None,
+            "lastUpdatedAt": last_updated_at,
+        }
+        return snapshot, meta
+
+    def test_cold_start_duplicate_skip_md5_backup_and_cursor_guard(self):
+        git_root = self.root / "pull-root"
+        remote = "git@github.com:acme/shared.git"
+        repo1 = init_git_repo(git_root / "checkout-one", remote=remote)
+        repo2 = init_git_repo(git_root / "checkout-two", remote=remote)
+        repo3 = init_git_repo(
+            git_root / "other-repo", remote="git@github.com:acme/other.git"
+        )
+        repo_empty = init_git_repo(
+            git_root / "no-snaps", remote="git@github.com:acme/nosnaps.git"
+        )
+
+        chat_shared = "21212121-2121-2121-2121-212121212121"
+        chat_other = "22222222-2222-2222-2222-222222222222"
+        snap, meta = self._snapshot_for(chat_shared, str(repo1), name="Shared")
+        self._write_snapshot_files(meta["projectIdentifier"], chat_shared, snap, meta)
+        snap_o, meta_o = self._snapshot_for(chat_other, str(repo3), name="Other")
+        self._write_snapshot_files(meta_o["projectIdentifier"], chat_other, snap_o, meta_o)
+
+        backups = []
+        orig_backup = db.backup_db
+
+        def tracking_backup(db_path, keep=2):
+            backups.append(Path(db_path))
+            return orig_backup(db_path, keep=keep)
+
+        err = io.StringIO()
+        with patch.object(cli, "is_cursor_running", return_value=True), patch.object(
+            importer, "is_cursor_running", return_value=True
+        ), patch("sys.stdout"), patch("sys.stderr", err):
+            cli.cmd_pull(
+                self._pull_args(
+                    git_root=str(git_root),
+                    max_depth=2,
+                    force=False,
+                    project=None,
+                )
+            )
+        self.assertIsNone(get_kv(self.global_db, f"composerData:{chat_shared}"))
+        self.assertIn("Cursor is running", err.getvalue())
+
+        err = io.StringIO()
+        with patch.object(db, "backup_db", side_effect=tracking_backup), patch(
+            "sys.stdout"
+        ), patch("sys.stderr", err):
+            cli.cmd_pull(
+                self._pull_args(
+                    git_root=str(git_root),
+                    max_depth=2,
+                    force=True,
+                    project=None,
+                )
+            )
+
+        self.assertEqual(self.backend.pull_calls, 1)
+        self.assertIsNotNone(get_kv(self.global_db, f"composerData:{chat_shared}"))
+        self.assertIsNotNone(get_kv(self.global_db, f"composerData:{chat_other}"))
+        row = fetch_composer_header_row(self.global_db, chat_shared)
+        self.assertIsNotNone(row)
+        expected_ws = linux_workspace_id(str(repo1))
+        self.assertEqual(row["workspaceId"], expected_ws)
+        self.assertTrue((self.ws_storage / expected_ws).is_dir())
+        self.assertTrue((self.ws_storage / linux_workspace_id(str(repo3))).is_dir())
+        self.assertFalse((self.ws_storage / linux_workspace_id(str(repo2))).is_dir())
+        self.assertIn("Skipping duplicate checkout", err.getvalue())
+        global_backups = [p for p in backups if p == self.global_db]
+        self.assertEqual(len(global_backups), 1)
+        self.assertFalse(
+            (self.snapshots_dir / paths.get_project_identifier(str(repo_empty))).exists()
+        )
+
+    def test_warm_noop_fast_skip_and_diverged_remote(self):
+        git_root = self.root / "pull-warm"
+        repo = init_git_repo(
+            git_root / "warm-repo", remote="git@github.com:acme/warm.git"
+        )
+        chat_id = "23232323-2323-2323-2323-232323232323"
+        snap, meta = self._snapshot_for(
+            chat_id,
+            str(repo),
+            name="Warm",
+            last_updated_at=1_700_000_000_000,
+            source_machine="remote-machine",
+        )
+        self._write_snapshot_files(meta["projectIdentifier"], chat_id, snap, meta)
+
+        with patch("sys.stdout"), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=True, project=None)
+            )
+        self.assertIsNotNone(fetch_composer_header_row(self.global_db, chat_id))
+
+        backups_before = list(self.global_db.parent.glob("state.backup_*"))
+        opens, counting_init = self._count_global_opens()
+        with patch.object(db.CursorDB, "__init__", counting_init), patch.object(
+            importer, "read_snapshot_file", side_effect=AssertionError("decompressed")
+        ), patch.object(db, "backup_db", side_effect=AssertionError("backup")), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=True, project=None)
+            )
+        global_opens = [p for p in opens if Path(p) == self.global_db]
+        self.assertEqual(len(global_opens), 1)
+        self.assertEqual(
+            list(self.global_db.parent.glob("state.backup_*")), backups_before
+        )
+
+        # Same-count diverged remote snapshot with a different lastUpdatedAt.
+        diverged_snap, diverged_meta = self._snapshot_for(
+            chat_id,
+            str(repo),
+            name="Warm",
+            bubble_ids=["b1", "remote-only"],
+            last_updated_at=1_700_000_999_000,
+            source_machine="other-remote",
+        )
+        self._write_snapshot_files(
+            diverged_meta["projectIdentifier"], chat_id, diverged_snap, diverged_meta
+        )
+        with patch("sys.stdout"), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=True, project=None)
+            )
+
+        conn = sqlite3.connect(str(self.global_db))
+        header_ids = [
+            r[0] for r in conn.execute("SELECT composerId FROM composerHeaders").fetchall()
+        ]
+        conn.close()
+        self.assertIn(chat_id, header_ids)
+        self.assertGreaterEqual(len(header_ids), 2)
+        self.assertIsNotNone(get_kv(self.global_db, f"composerData:{chat_id}"))
+
+    def test_git_root_pull_ignores_ssh_workspace_and_creates_local_md5(self):
+        git_root = self.root / "pull-ssh-isolation"
+        repo = init_git_repo(
+            git_root / "ssh-conflict-repo", remote="git@github.com:acme/ssh-conflict.git"
+        )
+        repo_path = str(repo)
+        ssh_ws_id = "wssshonly0000000000000000000001"
+        ssh_ws_dir = make_workspace(
+            self.ws_storage,
+            ssh_ws_id,
+            repo_path,
+            folder_uri=f"vscode-remote://ssh-remote%2Bcore{os.path.normpath(repo_path)}",
+        )
+        chat_id = "24242424-2424-2424-2424-242424242424"
+        snap, meta = self._snapshot_for(chat_id, repo_path, name="Local target")
+        self._write_snapshot_files(meta["projectIdentifier"], chat_id, snap, meta)
+
+        with patch("sys.stdout"), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=True, project=None)
+            )
+
+        expected_local_ws = linux_workspace_id(repo_path)
+        self.assertTrue((self.ws_storage / expected_local_ws).is_dir())
+        row = fetch_composer_header_row(self.global_db, chat_id)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["workspaceId"], expected_local_ws)
+        self.assertNotEqual(row["workspaceId"], ssh_ws_id)
+        ssh_ws_data = get_kv(
+            ssh_ws_dir / "state.vscdb", "composer.composerData", table="ItemTable"
+        )
+        self.assertNotIn(chat_id, ssh_ws_data.get("selectedComposerIds", []))
+
+
+class TestCliFlagValidation(IncrementalGitRootTestCase):
+    def _assert_exit(self, args, is_push: bool):
+        err = io.StringIO()
+        with patch("sys.stderr", err):
+            with self.assertRaises(SystemExit) as cm:
+                cli._validate_git_root_args(args, is_push=is_push)
+        self.assertEqual(cm.exception.code, 1)
+        self.assertTrue(err.getvalue().strip())
+
+    def test_invalid_flag_combinations_exit_1(self):
+        git_root = self.root / "exists-dir"
+        git_root.mkdir()
+        self._assert_exit(
+            self._push_args(git_root=str(git_root), project=self.project_path),
+            True,
+        )
+        self._assert_exit(
+            self._push_args(git_root=str(git_root), project=None, workspace="1"),
+            True,
+        )
+        self._assert_exit(
+            self._push_args(git_root=str(git_root), project=None, select=True),
+            True,
+        )
+        self._assert_exit(
+            self._push_args(git_root=str(git_root), project=None, ahead=True),
+            True,
+        )
+        self._assert_exit(
+            self._push_args(git_root=str(git_root), project=None, max_depth=-1),
+            True,
+        )
+        self._assert_exit(
+            self._push_args(git_root=None, max_depth=2, project=self.project_path),
+            True,
+        )
+        self._assert_exit(
+            self._push_args(git_root=str(self.root / "missing-root"), project=None),
+            True,
+        )
+
+        with patch("sys.stderr"):
+            with self.assertRaises(SystemExit) as cm:
+                cli.cmd_push(
+                    self._push_args(git_root=str(git_root), project=self.project_path)
+                )
+        self.assertEqual(cm.exception.code, 1)
+
+        with patch("sys.stderr"):
+            with self.assertRaises(SystemExit) as cm:
+                cli.cmd_pull(
+                    self._pull_args(git_root=str(git_root), project=self.project_path)
+                )
+        self.assertEqual(cm.exception.code, 1)
+
+        with patch("sys.stderr"):
+            with self.assertRaises(SystemExit) as cm:
+                cli.cmd_pull(
+                    self._pull_args(git_root=None, max_depth=2, project=self.project_path)
+                )
+        self.assertEqual(cm.exception.code, 1)
+
+        # Ensure -i is not bound on push (long-flag --incremental only)
+        with patch("sys.argv", ["cursaves", "push", "-i"]), patch("sys.stderr"):
+            with self.assertRaises(SystemExit) as cm:
+                cli.main()
+        self.assertEqual(cm.exception.code, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
