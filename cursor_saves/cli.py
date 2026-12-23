@@ -1449,7 +1449,7 @@ def _cmd_pull_git_root(args, git_root_cfg: tuple[Path, int]) -> None:
         return
 
     success, failure, repos_imported = import_projects_batch(
-        project_specs, force=args.force
+        project_specs, force=args.force, local_only=True
     )
     print(
         f"\nDone: {success} imported, {failure} failed "
