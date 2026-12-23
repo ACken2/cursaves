@@ -1033,5 +1033,241 @@ class TestHelpersAndNullTimestamp(CursorSchemaTestCase):
             self.assertEqual(counts[composer_id], 1)
 
 
+class TestReviewRegressionFixes(CursorSchemaTestCase):
+    def test_like_wildcards_do_not_match_unrelated_keys(self):
+        create_cursor_335_db(self.global_db)
+        victim_id = "aaaaaaaa-1111-1111-1111-111111111111"
+        underscore_id = "aaaaaaaa-1111-1111-1111-11111111111_"
+        percent_id = "aaaaaaaa-1111-%"
+        ws_id = "wslikesafe0000000000000000000001"
+        ws_dir = make_workspace(self.ws_storage, ws_id, self.project_path)
+
+        put_kv(
+            self.global_db,
+            f"composerData:{victim_id}",
+            {
+                "composerId": victim_id,
+                "name": "Victim chat",
+                "createdAt": 1,
+                "fullConversationHeadersOnly": [],
+            },
+        )
+        put_kv(self.global_db, f"bubbleId:{victim_id}:vb1", {"bubbleId": "vb1"})
+        put_kv(self.global_db, f"bubbleId:{victim_id}:vb2", {"bubbleId": "vb2"})
+        put_kv(
+            self.global_db,
+            f"composerConvHeaders:{victim_id}:000000",
+            header_chunk(["vb1", "vb2"]),
+        )
+        put_kv(self.global_db, "literal:foo_bar:keep", {"keep": True})
+        put_kv(self.global_db, "literal:fooXbar:other", {"other": True})
+        put_kv(self.global_db, "literal:abc%def:keep", {"keep": True})
+        put_kv(self.global_db, "literal:abcXYZdef:other", {"other": True})
+        put_kv(self.global_db, r"literal:path\name:keep", {"keep": True})
+        put_kv(self.global_db, "literal:pathname:other", {"other": True})
+
+        self.assertEqual(
+            importer._check_conflict(
+                self.global_db, underscore_id, {"vb1", "vb2"}, {"vb1", "vb2"}
+            ),
+            "new",
+        )
+        self.assertEqual(
+            importer._check_conflict(
+                self.global_db, percent_id, {"vb1", "vb2"}, {"vb1", "vb2"}
+            ),
+            "new",
+        )
+        with db.CursorDB(self.global_db) as cdb:
+            self.assertEqual(cdb.get_conv_header_chunks(underscore_id), {})
+            self.assertEqual(cdb.get_conv_header_chunks(percent_id), {})
+            self.assertEqual(
+                set(cdb.get_conv_header_chunks(victim_id).keys()), {"000000"}
+            )
+
+        for crafted_id in (underscore_id, percent_id):
+            snapshot = self._base_snapshot(
+                crafted_id,
+                name="Crafted chat",
+                bubble_ids=["cb1"],
+                conv_headers={"000000": header_chunk(["cb1"])},
+                full_headers=[{"bubbleId": "cb1", "type": 1}],
+            )
+            snap_path = self._write_snapshot(snapshot)
+            ok = importer.import_snapshot(
+                snap_path,
+                self.project_path,
+                target_workspace_dir=ws_dir,
+                skip_backup=True,
+            )
+            self.assertTrue(ok)
+
+        self.assertIsNotNone(get_kv(self.global_db, f"bubbleId:{victim_id}:vb1"))
+        self.assertIsNotNone(get_kv(self.global_db, f"bubbleId:{victim_id}:vb2"))
+        victim_chunk = get_kv(
+            self.global_db, f"composerConvHeaders:{victim_id}:000000"
+        )
+        self.assertEqual([h["bubbleId"] for h in victim_chunk], ["vb1", "vb2"])
+        victim_data = get_kv(self.global_db, f"composerData:{victim_id}")
+        self.assertEqual(victim_data["name"], "Victim chat")
+
+        with db.CursorDB(self.global_db) as cdb:
+            underscore_keys = cdb.list_keys("literal:foo_bar:")
+            self.assertEqual(underscore_keys, ["literal:foo_bar:keep"])
+            percent_keys = cdb.list_keys("literal:abc%")
+            self.assertEqual(percent_keys, ["literal:abc%def:keep"])
+            slash_keys = cdb.list_keys(r"literal:path\name:")
+            self.assertEqual(slash_keys, [r"literal:path\name:keep"])
+
+            underscore_chunks = cdb.get_conv_header_chunks(underscore_id)
+            self.assertEqual(
+                [h["bubbleId"] for h in underscore_chunks.get("000000", [])],
+                ["cb1"],
+            )
+            self.assertEqual(
+                [h["bubbleId"] for h in cdb.get_conv_header_chunks(victim_id)["000000"]],
+                ["vb1", "vb2"],
+            )
+
+            deleted_underscore = cdb.delete_keys_by_prefix("literal:foo_bar:")
+            self.assertEqual(deleted_underscore, 1)
+            deleted_percent = cdb.delete_keys_by_prefix("literal:abc%")
+            self.assertEqual(deleted_percent, 1)
+            deleted_slash = cdb.delete_keys_by_prefix(r"literal:path\name:")
+            self.assertEqual(deleted_slash, 1)
+
+        self.assertIsNone(get_kv(self.global_db, "literal:foo_bar:keep"))
+        self.assertIsNotNone(get_kv(self.global_db, "literal:fooXbar:other"))
+        self.assertIsNone(get_kv(self.global_db, "literal:abc%def:keep"))
+        self.assertIsNotNone(get_kv(self.global_db, "literal:abcXYZdef:other"))
+        self.assertIsNone(get_kv(self.global_db, r"literal:path\name:keep"))
+        self.assertIsNotNone(get_kv(self.global_db, "literal:pathname:other"))
+
+    def test_malformed_non_dict_conv_headers_imports(self):
+        create_cursor_335_db(self.global_db)
+        composer_id = "bbbbbbbb-2222-2222-2222-222222222222"
+        ws_id = "wsmalformed000000000000000000001"
+        ws_dir = make_workspace(self.ws_storage, ws_id, self.project_path)
+        snapshot = self._base_snapshot(
+            composer_id,
+            name="Legacy headers chat",
+            bubble_ids=["mb1"],
+            full_headers=[{"bubbleId": "mb1", "type": 1}],
+        )
+        snapshot["convHeaders"] = ["not-a-dict"]
+        snap_path = self._write_snapshot(snapshot)
+        ok = importer.import_snapshot(
+            snap_path,
+            self.project_path,
+            target_workspace_dir=ws_dir,
+            skip_backup=True,
+        )
+        self.assertTrue(ok)
+        self.assertIsNotNone(get_kv(self.global_db, f"composerData:{composer_id}"))
+        self.assertIsNotNone(get_kv(self.global_db, f"bubbleId:{composer_id}:mb1"))
+
+    def test_unmigrated_empty_table_falls_back_to_itemtable(self):
+        self.global_db.parent.mkdir(parents=True, exist_ok=True)
+        conn = _connect(self.global_db)
+        conn.executescript(COMPOSER_HEADERS_DDL)
+        conn.commit()
+        conn.close()
+        composer_id = "cccccccc-3333-3333-3333-333333333333"
+        put_kv(
+            self.global_db,
+            "composer.composerHeaders",
+            {
+                "allComposers": [
+                    {
+                        "composerId": composer_id,
+                        "name": "Legacy fallback chat",
+                        "createdAt": 9,
+                    }
+                ]
+            },
+            table="ItemTable",
+        )
+        paths.invalidate_headers_cache()
+        headers = paths.get_global_composer_headers()
+        self.assertEqual(len(headers), 1)
+        self.assertEqual(headers[0]["composerId"], composer_id)
+        self.assertEqual(headers[0]["name"], "Legacy fallback chat")
+
+    def test_archived_recency_uses_max_base_and_archived_at(self):
+        create_cursor_335_db(self.global_db)
+        composer_id = "dddddddd-4444-4444-4444-444444444444"
+        entry = {
+            "composerId": composer_id,
+            "name": "Archived chat",
+            "createdAt": 100,
+            "lastUpdatedAt": 200,
+            "isArchived": True,
+            "archivedAt": 500,
+            "workspaceIdentifier": {"id": "wsarchived"},
+        }
+        with db.CursorDB(self.global_db) as cdb:
+            cdb.upsert_composer_header(entry, bump_version=True)
+        row = fetch_composer_header_row(self.global_db, composer_id)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["isArchived"], 1)
+        self.assertEqual(row["recency"], 500)
+
+        entry["lastUpdatedAt"] = 800
+        entry["archivedAt"] = 500
+        with db.CursorDB(self.global_db) as cdb:
+            cdb.upsert_composer_header(entry, bump_version=True)
+        row = fetch_composer_header_row(self.global_db, composer_id)
+        self.assertEqual(row["recency"], 800)
+
+    def test_best_of_n_takes_precedence_over_subagent_signals(self):
+        create_cursor_335_db(self.global_db)
+        composer_id = "task-eeeeeeee-5555-5555-5555-555555555555"
+        entry = {
+            "composerId": composer_id,
+            "name": "Best of N",
+            "createdAt": 11,
+            "isBestOfNSubcomposer": True,
+            "subagentInfo": {"parentComposerId": "parent-id"},
+            "workspaceIdentifier": {"id": "wsbestofn"},
+        }
+        self.assertFalse(db.is_subagent_composer(composer_id, entry))
+        with db.CursorDB(self.global_db) as cdb:
+            cdb.upsert_composer_header(entry, bump_version=True)
+        row = fetch_composer_header_row(self.global_db, composer_id)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["isSubagent"], 0)
+
+    def test_get_composer_headers_include_subagents(self):
+        create_cursor_335_db(self.global_db)
+        chat_id = "ffffffff-6666-6666-6666-666666666666"
+        sub_id = "task-99999999-7777-7777-7777-777777777777"
+        insert_composer_header_row(
+            self.global_db,
+            chat_id,
+            "wssub",
+            {"composerId": chat_id, "name": "Normal", "createdAt": 1},
+            created_at=1,
+            recency=2,
+            is_subagent=0,
+        )
+        insert_composer_header_row(
+            self.global_db,
+            sub_id,
+            "wssub",
+            {"composerId": sub_id, "name": "Sub", "createdAt": 1},
+            created_at=1,
+            recency=1,
+            is_subagent=1,
+        )
+        with db.CursorDB(self.global_db) as cdb:
+            default_ids = {h["composerId"] for h in cdb.get_composer_headers()}
+            all_ids = {
+                h["composerId"]
+                for h in cdb.get_composer_headers(include_subagents=True)
+            }
+        self.assertEqual(default_ids, {chat_id})
+        self.assertEqual(all_ids, {chat_id, sub_id})
+
+
 if __name__ == "__main__":
     unittest.main()
