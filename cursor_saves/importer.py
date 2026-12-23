@@ -302,7 +302,8 @@ def import_snapshot(
     target_path = os.path.normpath(target_project_path)
 
     composer_data = snapshot["composerData"]
-    conv_headers = snapshot.get("convHeaders") or {}
+    raw_conv_headers = snapshot.get("convHeaders")
+    conv_headers = raw_conv_headers if isinstance(raw_conv_headers, dict) else {}
     headers = db.extract_conversation_headers(composer_data, conv_headers)
 
     # Skip empty conversations (new-but-never-used chats)
