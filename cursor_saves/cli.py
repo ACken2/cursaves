@@ -14,13 +14,16 @@ from .importer import (
     copy_between_workspaces,
     doctor_audit,
     doctor_recover,
+    evaluate_conversation_dirty,
     find_snapshot_dir_for_project,
     format_sync_status,
     get_push_status_for_conversation,
     get_sync_status_for_snapshot,
     import_all_snapshots,
     import_from_snapshot_dir,
+    import_projects_batch,
     import_snapshot,
+    is_cursor_running,
     list_snapshot_projects,
     list_snapshot_files,
     read_snapshot_file,
@@ -590,14 +593,24 @@ def _select_workspace() -> tuple[str, "Path", str | None] | None:
     return ws["path"], ws["workspace_dir"], ws.get("host")
 
 
-def _select_conversations(project_path: str, prompt: str = "push", workspace_dir: "Path | None" = None) -> list[str]:
+def _select_conversations(
+    project_path: str,
+    prompt: str = "push",
+    workspace_dir: "Path | None" = None,
+    allowed_ids: "Optional[set[str]]" = None,
+    _cdb: "Optional[db.CursorDB]" = None,
+) -> list[str]:
     """Show conversations for a workspace and let the user pick.
 
     Returns a list of selected composer IDs, or empty list.
     """
     from .interactive import select_conversations as tui_select_conversations
 
-    conversations = export.list_conversations(project_path, workspace_dir=workspace_dir)
+    conversations = export.list_conversations(
+        project_path, workspace_dir=workspace_dir, _cdb=_cdb
+    )
+    if allowed_ids is not None:
+        conversations = [c for c in conversations if c.get("id") in allowed_ids]
     if not conversations:
         print(f"No conversations found for {project_path}")
         return []
@@ -608,6 +621,108 @@ def _select_conversations(project_path: str, prompt: str = "push", workspace_dir
     print(f"\n  {project_name}: {len(conversations)} conversation(s)\n")
 
     return tui_select_conversations(conversations, action=prompt)
+
+
+def _validate_git_root_args(args, *, is_push: bool) -> Optional[tuple[Path, int]]:
+    """Validate --git-root / --max-depth and reject incompatible flags."""
+    git_root = getattr(args, "git_root", None)
+    raw_max_depth = getattr(args, "max_depth", None)
+
+    if raw_max_depth is not None and not git_root:
+        print("Error: --max-depth requires --git-root.", file=sys.stderr)
+        sys.exit(1)
+
+    if not git_root:
+        return None
+
+    max_depth = 2 if raw_max_depth is None else raw_max_depth
+    if max_depth < 0:
+        print("Error: --max-depth must be >= 0.", file=sys.stderr)
+        sys.exit(1)
+
+    conflicts = []
+    if getattr(args, "project", None):
+        conflicts.append("--project/-p")
+    if getattr(args, "workspace", None):
+        conflicts.append("--workspace/-w")
+    if getattr(args, "select", False):
+        conflicts.append("--select/-s")
+    if is_push and getattr(args, "ahead", False):
+        conflicts.append("--ahead/-a")
+    if conflicts:
+        print(
+            "Error: --git-root cannot be combined with "
+            + ", ".join(conflicts)
+            + ".",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    root_path = Path(os.path.normpath(os.path.expanduser(git_root)))
+    if not root_path.exists() or not root_path.is_dir():
+        print(
+            f"Error: --git-root path does not exist or is not a directory: {root_path}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    return root_path, max_depth
+
+
+def _select_batch_items(items: list[dict]) -> list[dict]:
+    """Interactively select conversations across multiple repositories."""
+    print(f"\n  {len(items)} conversation(s) across repositories:\n")
+    print(f"  {'#':<4} {'Name':<36} {'Repository'}")
+    print(f"  {'-' * 70}")
+
+    for i, item in enumerate(items, 1):
+        name = item.get("name") or "Untitled"
+        if len(name) > 34:
+            name = name[:31] + "..."
+        repo_label = item.get("repo_label") or item.get("project_path") or ""
+        if len(repo_label) > 30:
+            repo_label = "..." + repo_label[-27:]
+        print(f"  {i:<4} {name:<36} {repo_label}")
+
+    print(f"\n  Push these? (e.g. 1,3,5 or 1-3 or 'all') [all]:")
+    try:
+        choice = input("  > ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return []
+
+    if not choice:
+        choice = "all"
+
+    indices = _parse_selection(choice, len(items))
+    if not indices:
+        print("No conversations selected.")
+        return []
+
+    return [items[i - 1] for i in indices]
+
+
+def _collect_dirty_conversations(
+    project_path: str,
+    workspace_dir: "Path | None",
+    project_snap_dir: Path,
+    global_cdb: "db.CursorDB",
+) -> list[dict]:
+    """Return workspace conversations that evaluate_conversation_dirty marks dirty."""
+    conversations = export.get_workspace_conversations(
+        project_path, workspace_dir=workspace_dir, _cdb=global_cdb
+    )
+    dirty = []
+    for conv in conversations:
+        composer_id = conv.get("composerId")
+        if not composer_id:
+            continue
+        is_dirty, _reason = evaluate_conversation_dirty(
+            composer_id, project_snap_dir, global_cdb, conv_header=conv
+        )
+        if is_dirty:
+            dirty.append(conv)
+    return dirty
 
 
 def _find_ahead_conversations() -> list[dict]:
@@ -973,14 +1088,232 @@ def cmd_sync(args):
         print("Already in sync.")
 
 
+def _cmd_push_incremental(args, backend, snapshots_dir: Path) -> None:
+    """Single-project --incremental push: export only dirty conversations."""
+    if args.select:
+        result = _select_workspace()
+        if not result:
+            return
+        project_path, workspace_dir, source_host = result
+    else:
+        project_path, workspace_dir, source_host = _resolve_project_and_workspace(args)
+
+    global_db = paths.get_global_db_path()
+    if not global_db.exists():
+        return
+
+    saved: list[Path] = []
+    with db.CursorDB(global_db) as global_cdb:
+        project_id = paths.get_project_identifier(project_path)
+        project_snap_dir = snapshots_dir / project_id
+        dirty = _collect_dirty_conversations(
+            project_path, workspace_dir, project_snap_dir, global_cdb
+        )
+        if not dirty:
+            print("All conversations are up to date.")
+            return
+
+        if backend.has_remote():
+            if not backend.pull(snapshots_dir):
+                print(
+                    "Warning: Could not sync with remote, continuing anyway...",
+                    file=sys.stderr,
+                )
+            dirty = _collect_dirty_conversations(
+                project_path, workspace_dir, project_snap_dir, global_cdb
+            )
+            if not dirty:
+                print("All conversations are up to date.")
+                return
+
+        dirty_id_set = {c.get("composerId") for c in dirty if c.get("composerId")}
+        if getattr(args, "all_chats", False):
+            selected_ids = [c.get("composerId") for c in dirty if c.get("composerId")]
+        else:
+            selected_ids = _select_conversations(
+                project_path,
+                prompt="push",
+                workspace_dir=workspace_dir,
+                allowed_ids=dirty_id_set,
+                _cdb=global_cdb,
+            )
+            if not selected_ids:
+                return
+
+        saved = export.checkpoint_project(
+            project_path,
+            composer_ids=selected_ids,
+            workspace_dir=workspace_dir,
+            source_host=source_host,
+            _cdb=global_cdb,
+        )
+
+    if saved and backend.has_remote():
+        print("  Pushing...", end="", flush=True)
+        if backend.push(snapshots_dir):
+            print(" done")
+        else:
+            print(" failed", file=sys.stderr)
+    elif saved:
+        print("  No remote configured, skipping push")
+
+    if saved:
+        print(f"\nDone. {len(saved)} conversation(s) saved.")
+    else:
+        print("No conversations found to checkpoint.")
+
+
+def _cmd_push_git_root(args, git_root_cfg: tuple[Path, int], backend, snapshots_dir: Path) -> None:
+    """Batch --git-root push across locally opened repositories."""
+    root_path, max_depth = git_root_cfg
+    repos = paths.find_git_repos(root_path, max_depth=max_depth)
+    matched: list[tuple[Path, list[Path]]] = []
+    for repo in repos:
+        local_ws_dirs = paths.find_workspace_dirs_for_project(str(repo), local_only=True)
+        if local_ws_dirs:
+            matched.append((repo, local_ws_dirs))
+
+    if not matched:
+        print(f"No local Cursor workspaces found for repositories under {root_path}.")
+        return
+
+    global_db = paths.get_global_db_path()
+    if not global_db.exists():
+        return
+
+    incremental = getattr(args, "incremental", False)
+
+    def _collect_items(global_cdb, dirty_only: bool) -> list[dict]:
+        items: list[dict] = []
+        seen: set[tuple[str, str]] = set()
+        for repo, local_ws_dirs in matched:
+            repo_str = str(repo)
+            project_id = paths.get_project_identifier(repo_str)
+            project_snap_dir = snapshots_dir / project_id
+            repo_label = os.path.basename(os.path.normpath(repo_str)) or repo_str
+            for ws_dir in local_ws_dirs:
+                conversations = export.get_workspace_conversations(
+                    repo_str, workspace_dir=ws_dir, _cdb=global_cdb
+                )
+                for conv in conversations:
+                    composer_id = conv.get("composerId")
+                    if not composer_id:
+                        continue
+                    key = (project_id, composer_id)
+                    if key in seen:
+                        continue
+                    if dirty_only:
+                        is_dirty, _reason = evaluate_conversation_dirty(
+                            composer_id,
+                            project_snap_dir,
+                            global_cdb,
+                            conv_header=conv,
+                        )
+                        if not is_dirty:
+                            continue
+                    elif not global_cdb.get_json(f"composerData:{composer_id}"):
+                        continue
+                    seen.add(key)
+                    items.append({
+                        "composerId": composer_id,
+                        "name": conv.get("name") or "Untitled",
+                        "project_path": repo_str,
+                        "workspace_dir": ws_dir,
+                        "project_id": project_id,
+                        "repo_label": repo_label,
+                    })
+        return items
+
+    total_saved = 0
+    with db.CursorDB(global_db) as global_cdb:
+        if incremental:
+            items = _collect_items(global_cdb, dirty_only=True)
+            if not items:
+                print("All repositories are up to date.")
+                return
+            if backend.has_remote():
+                if not backend.pull(snapshots_dir):
+                    print(
+                        "Warning: Could not sync with remote, continuing anyway...",
+                        file=sys.stderr,
+                    )
+                items = _collect_items(global_cdb, dirty_only=True)
+                if not items:
+                    print("All repositories are up to date.")
+                    return
+        else:
+            if backend.has_remote():
+                if not backend.pull(snapshots_dir):
+                    print(
+                        "Warning: Could not sync with remote, continuing anyway...",
+                        file=sys.stderr,
+                    )
+            items = _collect_items(global_cdb, dirty_only=False)
+
+        if not items:
+            print("No conversations found to checkpoint.")
+            return
+
+        if getattr(args, "all_chats", False):
+            selected = items
+        else:
+            selected = _select_batch_items(items)
+            if not selected:
+                return
+
+        grouped: dict[tuple[str, str], list[dict]] = {}
+        group_order: list[tuple[str, str]] = []
+        for item in selected:
+            key = (item["project_path"], str(item["workspace_dir"]))
+            if key not in grouped:
+                grouped[key] = []
+                group_order.append(key)
+            grouped[key].append(item)
+
+        for project_path, ws_dir_str in group_order:
+            ws_items = grouped[(project_path, ws_dir_str)]
+            ws_dir = Path(ws_dir_str)
+            ws_cids = [it["composerId"] for it in ws_items]
+            saved = export.checkpoint_project(
+                project_path,
+                composer_ids=ws_cids,
+                workspace_dir=ws_dir,
+                _cdb=global_cdb,
+            )
+            total_saved += len(saved)
+
+    if total_saved > 0 and backend.has_remote():
+        print("  Pushing...", end="", flush=True)
+        if backend.push(snapshots_dir):
+            print(" done")
+        else:
+            print(" failed", file=sys.stderr)
+    elif total_saved > 0:
+        print("  No remote configured, skipping push")
+
+    if total_saved > 0:
+        print(f"\nDone. {total_saved} conversation(s) saved.")
+    else:
+        print("No conversations found to checkpoint.")
+
+
 def cmd_push(args):
     """Checkpoint + push in one command."""
+    git_root_cfg = _validate_git_root_args(args, is_push=True)
     sync_dir = _require_sync_repo()
     backend = get_backend()
     snapshots_dir = paths.get_snapshots_dir()
 
+    if git_root_cfg is not None:
+        _cmd_push_git_root(args, git_root_cfg, backend, snapshots_dir)
+        return
+
     if getattr(args, "ahead", False):
         _push_ahead(sync_dir, backend=backend)
+        return
+
+    if getattr(args, "incremental", False):
+        _cmd_push_incremental(args, backend, snapshots_dir)
         return
 
     # Step 0: Pull latest from remote
@@ -1070,8 +1403,69 @@ def _backend_pull() -> bool:
         return False
 
 
+def _cmd_pull_git_root(args, git_root_cfg: tuple[Path, int]) -> None:
+    """Batch --git-root pull: import snapshots for discovered local checkouts."""
+    _require_sync_repo()
+
+    if not args.force and is_cursor_running():
+        print(
+            "WARNING: Cursor is running. Close Cursor FIRST (Cmd+Q / quit),\n"
+            "then import, then reopen Cursor. If you import while Cursor is\n"
+            "running, Cursor will overwrite the sidebar registration on exit\n"
+            "and the imported chats will disappear.\n"
+            "Use --force to import anyway (not recommended).\n",
+            file=sys.stderr,
+        )
+        return
+
+    if not _backend_pull():
+        return
+
+    root_path, max_depth = git_root_cfg
+    repos = paths.find_git_repos(root_path, max_depth=max_depth)
+    snapshots_dir = paths.get_snapshots_dir()
+
+    project_specs: list[tuple[Path, str]] = []
+    seen_project_ids: dict[str, str] = {}
+    for repo in repos:
+        repo_str = str(repo)
+        project_id = paths.get_project_identifier(repo_str)
+        snap_dir = snapshots_dir / project_id
+        if not snap_dir.exists() or not list_snapshot_files(snap_dir):
+            continue
+        if project_id in seen_project_ids:
+            print(
+                f"Warning: Skipping duplicate checkout {repo_str} "
+                f"(project_id '{project_id}' already matched by "
+                f"{seen_project_ids[project_id]}).",
+                file=sys.stderr,
+            )
+            continue
+        seen_project_ids[project_id] = repo_str
+        project_specs.append((snap_dir, repo_str))
+
+    if not project_specs:
+        print(f"No snapshots found for repositories under {root_path}.")
+        return
+
+    success, failure, repos_imported = import_projects_batch(
+        project_specs, force=args.force
+    )
+    print(
+        f"\nDone: {success} imported, {failure} failed "
+        f"across {repos_imported} repositor{'y' if repos_imported == 1 else 'ies'}."
+    )
+    if success > 0:
+        _maybe_reload(args)
+
+
 def cmd_pull(args):
     """Pull + import snapshots in one command."""
+    git_root_cfg = _validate_git_root_args(args, is_push=False)
+    if git_root_cfg is not None:
+        _cmd_pull_git_root(args, git_root_cfg)
+        return
+
     sync_dir = _require_sync_repo()
 
     # Step 1: Pull from remote
@@ -1791,6 +2185,18 @@ def main():
         "--ahead", "-a", action="store_true",
         help="Find and push all conversations ahead of snapshots across all workspaces",
     )
+    p_push.add_argument(
+        "--incremental", action="store_true",
+        help="Only export conversations that changed since the last snapshot",
+    )
+    p_push.add_argument(
+        "--git-root", metavar="DIR",
+        help="Batch-push repositories discovered under DIR",
+    )
+    p_push.add_argument(
+        "--max-depth", type=int, default=None, metavar="N",
+        help="Maximum directory depth for --git-root discovery (default: 2)",
+    )
     p_push.set_defaults(func=cmd_push)
 
     # ── pull ────────────────────────────────────────────────────────
@@ -1813,6 +2219,14 @@ def main():
     p_pull.add_argument(
         "--reload", action="store_true",
         help="(deprecated, no effect) Cursor requires a full restart to see imports",
+    )
+    p_pull.add_argument(
+        "--git-root", metavar="DIR",
+        help="Batch-pull repositories discovered under DIR",
+    )
+    p_pull.add_argument(
+        "--max-depth", type=int, default=None, metavar="N",
+        help="Maximum directory depth for --git-root discovery (default: 2)",
     )
     p_pull.set_defaults(func=cmd_pull)
 
