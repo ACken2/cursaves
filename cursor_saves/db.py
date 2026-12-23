@@ -20,6 +20,15 @@ def _decode_sqlite_text(val: Any) -> Optional[str]:
     return str(val)
 
 
+def _escape_like_prefix(prefix: str) -> str:
+    """Escape SQLite LIKE metacharacters so prefix matches literally."""
+    return (
+        prefix.replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    )
+
+
 def is_subagent_composer(composer_id: str, composer_data: Optional[dict] = None) -> bool:
     """Return True when a composer should be classified as a subagent.
 
@@ -235,7 +244,8 @@ class CursorDB:
         try:
             if prefix:
                 rows = conn.execute(
-                    f"SELECT key FROM {table} WHERE key LIKE ?", (prefix + "%",)
+                    f"SELECT key FROM {table} WHERE key LIKE ? ESCAPE '\\'",
+                    (_escape_like_prefix(prefix) + "%",),
                 ).fetchall()
             else:
                 rows = conn.execute(f"SELECT key FROM {table}").fetchall()
@@ -361,8 +371,8 @@ class CursorDB:
         result: dict[str, list[dict]] = {}
         try:
             rows = conn.execute(
-                "SELECT key, value FROM cursorDiskKV WHERE key LIKE ? ORDER BY key ASC",
-                (prefix + "%",),
+                "SELECT key, value FROM cursorDiskKV WHERE key LIKE ? ESCAPE '\\' ORDER BY key ASC",
+                (_escape_like_prefix(prefix) + "%",),
             ).fetchall()
         except sqlite3.OperationalError:
             return {}
@@ -422,7 +432,7 @@ class CursorDB:
     def _get_write_conn(self) -> sqlite3.Connection:
         """Get or create a connection for write operations on the ORIGINAL database."""
         if not hasattr(self, "_write_conn") or self._write_conn is None:
-            self._write_conn = sqlite3.connect(str(self.db_path))
+            self._write_conn = sqlite3.connect(str(self.db_path), isolation_level=None)
         return self._write_conn
 
     def write_item(self, key: str, value: str, table: str = "ItemTable"):
@@ -461,7 +471,10 @@ class CursorDB:
             )
             conn.execute("COMMIT")
         except Exception:
-            conn.execute("ROLLBACK")
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
             raise
 
     def write_json_batch(self, items: list[tuple[str, Any]], table: str = "cursorDiskKV"):
@@ -493,7 +506,10 @@ class CursorDB:
             conn.execute("COMMIT")
             return total
         except Exception:
-            conn.execute("ROLLBACK")
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
             raise
 
     def delete_keys_by_prefix(self, prefix: str, table: str = "cursorDiskKV") -> int:
@@ -503,7 +519,8 @@ class CursorDB:
         """
         conn = self._get_write_conn()
         cur = conn.execute(
-            f"DELETE FROM {table} WHERE key LIKE ?", (prefix + "%",)
+            f"DELETE FROM {table} WHERE key LIKE ? ESCAPE '\\'",
+            (_escape_like_prefix(prefix) + "%",),
         )
         conn.commit()
         return cur.rowcount
@@ -565,7 +582,10 @@ class CursorDB:
                 self._bump_composer_headers_version(conn)
             conn.execute("COMMIT")
         except Exception:
-            conn.execute("ROLLBACK")
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
             raise
 
     def delete_composer_header(self, composer_id: str, *, bump_version: bool = True) -> int:
@@ -595,7 +615,10 @@ class CursorDB:
             conn.execute("COMMIT")
             return total
         except Exception:
-            conn.execute("ROLLBACK")
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
             raise
 
 
