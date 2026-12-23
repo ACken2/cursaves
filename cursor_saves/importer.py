@@ -221,11 +221,14 @@ def rewrite_paths(data: Any, old_prefix: str, new_prefix: str) -> Any:
         return data
 
 
-def find_or_create_workspace(project_path: str) -> Path:
+def find_or_create_workspace(project_path: str, local_only: bool = False) -> Path:
     """Find an existing workspace dir for the project, or create a new one.
 
     On Linux, prefers the deterministic MD5 workspace id derived from the
     project path and inode when that directory already exists.
+
+    When local_only is True, only file:// workspaces are considered so SSH
+    vscode-remote:// workspaces sharing the same path string are ignored.
 
     Returns the workspace directory path.
     """
@@ -240,7 +243,9 @@ def find_or_create_workspace(project_path: str) -> Path:
         except OSError:
             expected_ws_id = None
 
-    existing = paths.find_workspace_dirs_for_project(project_path)
+    existing = paths.find_workspace_dirs_for_project(
+        project_path, local_only=local_only
+    )
     if existing:
         if expected_ws_id:
             for ws_dir in existing:
@@ -995,7 +1000,10 @@ def evaluate_conversation_dirty(
     if not isinstance(meta, dict):
         return (True, "corrupt_meta")
 
-    snap_count = int(meta.get("messageCount") or 0)
+    raw_count = meta.get("messageCount")
+    if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count < 0:
+        return (True, "corrupt_meta")
+    snap_count = raw_count
     if local_count < snap_count:
         return (False, "behind")
     if local_count > snap_count:
@@ -1052,7 +1060,7 @@ def _can_fast_skip_snapshot(sf: Path, ws_dir: Path, read_cdb: db.CursorDB) -> bo
     if not isinstance(meta, dict):
         return False
     message_count = meta.get("messageCount")
-    if not isinstance(message_count, int) or isinstance(message_count, bool):
+    if not isinstance(message_count, int) or isinstance(message_count, bool) or message_count < 0:
         return False
     meta_count = message_count
 
@@ -1112,6 +1120,7 @@ def _can_fast_skip_snapshot(sf: Path, ws_dir: Path, read_cdb: db.CursorDB) -> bo
 def import_projects_batch(
     project_specs: list[tuple[Path, str]],
     force: bool = False,
+    local_only: bool = False,
 ) -> tuple[int, int, int]:
     """Import snapshots for multiple projects with one shared global DB read.
 
@@ -1164,7 +1173,10 @@ def import_projects_batch(
                 if not snapshot_files:
                     continue
                 repos_processed += 1
-                ws_dir = find_or_create_workspace(os.path.normpath(target_project_path))
+                ws_dir = find_or_create_workspace(
+                    os.path.normpath(target_project_path),
+                    local_only=local_only,
+                )
 
                 for sf in snapshot_files:
                     cid = _extract_composer_id_from_snapshot_path(sf)
