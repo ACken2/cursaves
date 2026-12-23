@@ -736,6 +736,33 @@ class TestIncrementalDirtyTriggers(IncrementalGitRootTestCase):
         self.assertFalse(dirty_soon)
         self.assertEqual(reason_soon, "up_to_date")
 
+    def test_corrupt_message_count_treated_as_corrupt_meta(self):
+        ws_id = "wscorrupt0000000000000000000001"
+        chat_id = "15161516-1516-1516-1516-151615161516"
+        self._seed_chat(chat_id, ws_id, self.project_path, name="Corrupt meta chat")
+        self._export_chat(self.project_path, chat_id)
+        snap_dir = self._project_snap_dir(self.project_path)
+        meta_path = snap_dir / f"{chat_id}.meta.json"
+        orig_meta = json.loads(meta_path.read_text())
+
+        for bad_count in ("abc", ["x"], True, False, -1, None):
+            bad_meta = dict(orig_meta)
+            bad_meta["messageCount"] = bad_count
+            meta_path.write_text(json.dumps(bad_meta, indent=2))
+            with db.CursorDB(self.global_db) as cdb:
+                dirty, reason = importer.evaluate_conversation_dirty(
+                    chat_id, snap_dir, cdb, conv_header={"name": "Corrupt meta chat"}
+                )
+            self.assertTrue(dirty, f"Expected dirty for messageCount={bad_count!r}")
+            self.assertEqual(reason, "corrupt_meta", f"Expected corrupt_meta for {bad_count!r}")
+
+        # Verify cmd_push --incremental repairs corrupt meta without crashing.
+        with patch("sys.stdout"), patch("sys.stderr"):
+            cli.cmd_push(self._push_args(incremental=True, all_chats=True))
+        repaired = json.loads(meta_path.read_text())
+        self.assertEqual(repaired["messageCount"], 2)
+        self.assertEqual(self.backend.push_calls, 1)
+
 
 class TestBehindRemoteSafety(IncrementalGitRootTestCase):
     def test_local_behind_is_not_exported(self):
@@ -1064,6 +1091,39 @@ class TestGitRootBatchPull(IncrementalGitRootTestCase):
         self.assertIn(chat_id, header_ids)
         self.assertGreaterEqual(len(header_ids), 2)
         self.assertIsNotNone(get_kv(self.global_db, f"composerData:{chat_id}"))
+
+    def test_git_root_pull_ignores_ssh_workspace_and_creates_local_md5(self):
+        git_root = self.root / "pull-ssh-isolation"
+        repo = init_git_repo(
+            git_root / "ssh-conflict-repo", remote="git@github.com:acme/ssh-conflict.git"
+        )
+        repo_path = str(repo)
+        ssh_ws_id = "wssshonly0000000000000000000001"
+        ssh_ws_dir = make_workspace(
+            self.ws_storage,
+            ssh_ws_id,
+            repo_path,
+            folder_uri=f"vscode-remote://ssh-remote%2Bcore{os.path.normpath(repo_path)}",
+        )
+        chat_id = "24242424-2424-2424-2424-242424242424"
+        snap, meta = self._snapshot_for(chat_id, repo_path, name="Local target")
+        self._write_snapshot_files(meta["projectIdentifier"], chat_id, snap, meta)
+
+        with patch("sys.stdout"), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=True, project=None)
+            )
+
+        expected_local_ws = linux_workspace_id(repo_path)
+        self.assertTrue((self.ws_storage / expected_local_ws).is_dir())
+        row = fetch_composer_header_row(self.global_db, chat_id)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["workspaceId"], expected_local_ws)
+        self.assertNotEqual(row["workspaceId"], ssh_ws_id)
+        ssh_ws_data = get_kv(
+            ssh_ws_dir / "state.vscdb", "composer.composerData", table="ItemTable"
+        )
+        self.assertNotIn(chat_id, ssh_ws_data.get("selectedComposerIds", []))
 
 
 class TestCliFlagValidation(IncrementalGitRootTestCase):
