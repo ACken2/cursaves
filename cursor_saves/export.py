@@ -12,9 +12,39 @@ from typing import Any, Optional
 from . import db, paths
 
 
+def _coerce_timestamp_ms(value: Any) -> int:
+    """Convert int/float/numeric str timestamps to a non-negative int.
+
+    Returns 0 for None or non-numeric values.
+    """
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value if value >= 0 else 0
+    if isinstance(value, float):
+        if value != value:  # NaN
+            return 0
+        n = int(value)
+        return n if n >= 0 else 0
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return 0
+        try:
+            if any(ch in text for ch in ".eE"):
+                n = int(float(text))
+            else:
+                n = int(text)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        return n if n >= 0 else 0
+    return 0
+
+
 def get_workspace_conversations(
     project_path: str,
     workspace_dir: Optional[Path] = None,
+    _cdb: Optional[db.CursorDB] = None,
 ) -> list[dict]:
     """Get the list of conversations for a project.
 
@@ -36,7 +66,7 @@ def get_workspace_conversations(
     all_conversations = []
     seen_ids: set[str] = set()
     ids_needing_metadata: list[tuple[str, str]] = []  # (composerId, ws_dir_str)
-    headers_map = paths._build_global_headers_map()
+    headers_map = paths._build_global_headers_map(_cdb=_cdb)
 
     for ws_dir in ws_dirs:
         ws_hash = ws_dir.name
@@ -94,21 +124,30 @@ def get_workspace_conversations(
 
     # Fetch metadata for IDs found only via pane/selection entries
     if ids_needing_metadata:
-        global_db = paths.get_global_db_path()
-        if global_db.exists():
-            with db.CursorDB(global_db) as cdb:
-                for cid, ws_dir_str in ids_needing_metadata:
-                    cd = cdb.get_json(f"composerData:{cid}")
-                    if cd:
-                        all_conversations.append({
-                            "composerId": cid,
-                            "name": cd.get("name", ""),
-                            "createdAt": cd.get("createdAt") or 0,
-                            "lastUpdatedAt": cd.get("lastUpdatedAt"),
-                            "unifiedMode": cd.get("unifiedMode", "agent"),
-                            "forceMode": cd.get("forceMode", ""),
-                            "_workspaceDir": ws_dir_str,
-                        })
+        def _append_metadata(cdb: db.CursorDB) -> None:
+            for cid, ws_dir_str in ids_needing_metadata:
+                cd = cdb.get_json(f"composerData:{cid}")
+                if cd:
+                    all_conversations.append({
+                        "composerId": cid,
+                        "name": cd.get("name", ""),
+                        "createdAt": cd.get("createdAt") or 0,
+                        "lastUpdatedAt": cd.get("lastUpdatedAt"),
+                        "conversationCheckpointLastUpdatedAt": cd.get(
+                            "conversationCheckpointLastUpdatedAt"
+                        ),
+                        "unifiedMode": cd.get("unifiedMode", "agent"),
+                        "forceMode": cd.get("forceMode", ""),
+                        "_workspaceDir": ws_dir_str,
+                    })
+
+        if _cdb is not None:
+            _append_metadata(_cdb)
+        else:
+            global_db = paths.get_global_db_path()
+            if global_db.exists():
+                with db.CursorDB(global_db) as cdb:
+                    _append_metadata(cdb)
 
     all_conversations.sort(
         key=lambda c: c.get("lastUpdatedAt") or c.get("createdAt") or 0, reverse=True
@@ -257,20 +296,23 @@ def format_timestamp(ts_ms: int) -> str:
 def list_conversations(
     project_path: str,
     workspace_dir: Optional[Path] = None,
+    _cdb: Optional[db.CursorDB] = None,
 ) -> list[dict]:
     """List all conversations for a project with display-friendly info.
 
     Returns list of dicts with: id, name, date, mode, messageCount.
+
+    Pass an open CursorDB via _cdb to reuse the caller's handle without closing it.
     """
-    conversations = get_workspace_conversations(project_path, workspace_dir=workspace_dir)
+    conversations = get_workspace_conversations(
+        project_path, workspace_dir=workspace_dir, _cdb=_cdb
+    )
     if not conversations:
         return []
 
     results = []
-    global_db = paths.get_global_db_path()
 
-    # Single DB connection for all lookups
-    with db.CursorDB(global_db) as cdb:
+    def _collect(cdb: db.CursorDB) -> None:
         for c in conversations:
             composer_id = c.get("composerId", "unknown")
 
@@ -290,6 +332,14 @@ def list_conversations(
                 "mode": c.get("unifiedMode", c.get("forceMode", "unknown")),
                 "messageCount": msg_count,
             })
+
+    if _cdb is not None:
+        _collect(_cdb)
+    else:
+        global_db = paths.get_global_db_path()
+        # Single DB connection for all lookups
+        with db.CursorDB(global_db) as cdb:
+            _collect(cdb)
 
     return results
 
@@ -526,7 +576,11 @@ def _compress_snapshot(snapshot: dict) -> bytes:
     return buf.getvalue()
 
 
-def save_snapshot(snapshot: dict, snapshots_dir: Path) -> Path:
+def save_snapshot(
+    snapshot: dict,
+    snapshots_dir: Path,
+    header_last_updated_at: Optional[int] = None,
+) -> Path:
     """Save a snapshot dict to a compressed JSON file.
     
     If compressed size exceeds the limit, trims older messageContexts
@@ -597,6 +651,11 @@ def save_snapshot(snapshot: dict, snapshots_dir: Path) -> Path:
     num_shards = 0
     if len(compressed) > SHARD_SIZE_BYTES:
         num_shards = (len(compressed) + SHARD_SIZE_BYTES - 1) // SHARD_SIZE_BYTES
+    last_updated = max(
+        _coerce_timestamp_ms(cd.get("lastUpdatedAt")),
+        _coerce_timestamp_ms(cd.get("conversationCheckpointLastUpdatedAt")),
+        _coerce_timestamp_ms(header_last_updated_at),
+    )
     meta = {
         "composerId": composer_id,
         "name": cd.get("name"),
@@ -608,6 +667,7 @@ def save_snapshot(snapshot: dict, snapshots_dir: Path) -> Path:
         "projectIdentifier": snapshot.get("projectIdentifier"),
         "version": snapshot.get("version"),
         "shardCount": num_shards if num_shards else None,
+        "lastUpdatedAt": last_updated if last_updated > 0 else None,
     }
     meta_file = project_dir / f"{composer_id}.meta.json"
     meta_file.write_text(json.dumps(meta, indent=2))
@@ -620,6 +680,7 @@ def checkpoint_project(
     composer_ids: Optional[list[str]] = None,
     workspace_dir: Optional[Path] = None,
     source_host: Optional[str] = None,
+    _cdb: Optional[db.CursorDB] = None,
 ) -> list[Path]:
     """Export conversations for a project to snapshots/.
 
@@ -627,13 +688,17 @@ def checkpoint_project(
     If workspace_dir is given, only reads from that specific workspace.
     Otherwise, export all conversations from all matching workspaces.
 
+    Pass an open CursorDB via _cdb to reuse the caller's handle without closing it.
+
     Returns list of saved snapshot file paths.
     """
     snapshots_dir = paths.get_snapshots_dir()
 
     t0 = time.time()
     print("  Fetching workspace conversations...", file=sys.stderr, flush=True)
-    conversations = get_workspace_conversations(project_path, workspace_dir=workspace_dir)
+    conversations = get_workspace_conversations(
+        project_path, workspace_dir=workspace_dir, _cdb=_cdb
+    )
     print(f"  Found {len(conversations)} conversation(s) in workspace(s)", file=sys.stderr, flush=True)
 
     # Filter to selected ids and count how many we'll actually process
@@ -650,19 +715,33 @@ def checkpoint_project(
 
     last_log_time = t0
     saved = []
-    global_db = paths.get_global_db_path()
-    with db.CursorDB(global_db) as cdb:
+
+    def _export_all(cdb: db.CursorDB) -> None:
+        nonlocal last_log_time
         for i, (c, composer_id) in enumerate(to_process, 1):
             # Export the conversation
             snapshot = export_conversation(project_path, composer_id, _cdb=cdb, source_host=source_host)
             if snapshot:
-                path = save_snapshot(snapshot, snapshots_dir)
+                header_ts = max(
+                    _coerce_timestamp_ms(c.get("lastUpdatedAt")),
+                    _coerce_timestamp_ms(c.get("conversationCheckpointLastUpdatedAt")),
+                )
+                path = save_snapshot(
+                    snapshot, snapshots_dir, header_last_updated_at=header_ts or None
+                )
                 saved.append(path)
-            
+
             # Log progress: every 10 items, or every 10 seconds since last log
             if i % 10 == 0 or (time.time() - last_log_time) >= 10:
                 print(f"  [{i}/{len(to_process)}] {composer_id}", file=sys.stderr, flush=True)
                 last_log_time = time.time()
+
+    if _cdb is not None:
+        _export_all(_cdb)
+    else:
+        global_db = paths.get_global_db_path()
+        with db.CursorDB(global_db) as cdb:
+            _export_all(cdb)
 
     total = time.time() - t0
     print(f"  Completed in {total:.1f}s", file=sys.stderr, flush=True)
