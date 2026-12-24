@@ -1697,6 +1697,84 @@ class TestPullFastSkipAndLedger(IncrementalGitRootTestCase):
         self.assertEqual(temp_copies, [])
         self.assertEqual(list_cursaves_tmp_dirs() - tmp_before, set())
 
+    def test_partially_deleted_chat_purges_stale_chunks_and_bubbles(self):
+        git_root = self.root / "partial-delete-root"
+        repo = init_git_repo(
+            git_root / "partial-repo", remote="git@github.com:acme/partial.git"
+        )
+        chat_id = "32323232-3232-3232-3232-323232323232"
+        snap, meta = self._remote_snapshot(
+            chat_id,
+            str(repo),
+            bubble_ids=["b1", "b2"],
+            include_meta_ts=True,
+        )
+        self._write_snapshot_files(meta["projectIdentifier"], chat_id, snap, meta)
+        with patch.object(importer, "is_cursor_running", return_value=False), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=False, project=None)
+            )
+
+        # Simulate partial deletion: composerData removed, stale chunk and orphan bubble remain.
+        conn = sqlite3.connect(str(self.global_db))
+        conn.execute(
+            "DELETE FROM cursorDiskKV WHERE key = ?", (f"composerData:{chat_id}",)
+        )
+        conn.commit()
+        conn.close()
+        put_kv(
+            self.global_db,
+            f"composerConvHeaders:{chat_id}:000099",
+            header_chunk(["orphan-stale"]),
+        )
+        put_kv(
+            self.global_db,
+            f"bubbleId:{chat_id}:orphan-stale",
+            {"bubbleId": "orphan-stale", "text": "phantom"},
+        )
+        paths.invalidate_headers_cache()
+
+        with patch.object(importer, "is_cursor_running", return_value=False), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=False, project=None)
+            )
+
+        self.assertIsNotNone(get_kv(self.global_db, f"composerData:{chat_id}"))
+        self.assertIsNotNone(get_kv(self.global_db, f"bubbleId:{chat_id}:b1"))
+        self.assertIsNotNone(get_kv(self.global_db, f"bubbleId:{chat_id}:b2"))
+        self.assertIsNone(
+            get_kv(self.global_db, f"composerConvHeaders:{chat_id}:000099")
+        )
+        self.assertIsNone(get_kv(self.global_db, f"bubbleId:{chat_id}:orphan-stale"))
+
+        with patch.object(importer, "is_cursor_running", return_value=False), patch.object(
+            importer, "read_snapshot_file", side_effect=AssertionError("decompressed")
+        ), patch.object(db, "backup_db", side_effect=AssertionError("backup")), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=False, project=None)
+            )
+
+    def test_empty_snapshot_or_meta_returns_none_fingerprint(self):
+        snap_dir = self.snapshots_dir / "empty-fp-proj"
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        cid = "33333333-3333-3333-3333-333333333333"
+        sf = snap_dir / f"{cid}.json.gz"
+        meta_path = snap_dir / f"{cid}.meta.json"
+
+        meta_path.write_bytes(b"")
+        sf.write_bytes(b"nonempty")
+        self.assertIsNone(importer._compute_snapshot_fingerprint(sf))
+
+        meta_path.write_text('{"composerId":"33333333-3333-3333-3333-333333333333"}')
+        sf.write_bytes(b"")
+        self.assertIsNone(importer._compute_snapshot_fingerprint(sf))
+
 
 if __name__ == "__main__":
     unittest.main()
