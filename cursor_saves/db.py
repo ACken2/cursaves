@@ -94,13 +94,32 @@ def _decode_sqlite_text(val: Any) -> Optional[str]:
     return str(val)
 
 
-def _escape_like_prefix(prefix: str) -> str:
-    """Escape SQLite LIKE metacharacters so prefix matches literally."""
-    return (
-        prefix.replace("\\", "\\\\")
-        .replace("%", "\\%")
-        .replace("_", "\\_")
-    )
+def _prefix_range_bounds(prefix: str) -> tuple[str, Optional[str]]:
+    """Return BINARY range bounds for keys that start with ``prefix``.
+
+    ``upper`` is None when every character in ``prefix`` is U+10FFFF; callers
+    then use ``key < X''`` as the exclusive upper bound so all matching TEXT
+    keys are included and BLOB keys are excluded.
+    """
+    if prefix == "":
+        raise ValueError("prefix must be non-empty")
+    i = len(prefix) - 1
+    while i >= 0 and prefix[i] == "\U0010ffff":
+        i -= 1
+    if i < 0:
+        return (prefix, None)
+    next_cp = ord(prefix[i]) + 1
+    if 0xD800 <= next_cp <= 0xDFFF:
+        next_cp = 0xE000
+    return (prefix, prefix[:i] + chr(next_cp))
+
+
+def _prefix_range_clause(prefix: str) -> tuple[str, tuple[str, ...]]:
+    """Return a SQL WHERE clause and bound parameters for a prefix match."""
+    lower, upper = _prefix_range_bounds(prefix)
+    if upper is not None:
+        return ("key >= ? AND key < ?", (lower, upper))
+    return ("key >= ? AND key < X''", (lower,))
 
 
 def is_subagent_composer(composer_id: str, composer_data: Optional[dict] = None) -> bool:
@@ -395,18 +414,41 @@ class CursorDB:
         """List all keys in a table, optionally filtered by prefix."""
         def _read(conn: sqlite3.Connection) -> list[str]:
             if prefix:
+                where_clause, params = _prefix_range_clause(prefix)
                 rows = conn.execute(
-                    f"SELECT key FROM {table} WHERE key LIKE ? ESCAPE '\\'",
-                    (_escape_like_prefix(prefix) + "%",),
+                    f"SELECT key FROM {table} WHERE {where_clause} ORDER BY key ASC",
+                    params,
                 ).fetchall()
             else:
-                rows = conn.execute(f"SELECT key FROM {table}").fetchall()
+                rows = conn.execute(
+                    f"SELECT key FROM {table} ORDER BY key ASC"
+                ).fetchall()
             return [r[0] for r in rows]
 
         try:
             return self._run_read(_read)
         except sqlite3.OperationalError:
             return []
+
+    def has_key_prefix(self, prefix: str, table: str = "cursorDiskKV") -> bool:
+        """Return True if any key in ``table`` starts with ``prefix``."""
+        def _read(conn: sqlite3.Connection) -> bool:
+            if prefix:
+                where_clause, params = _prefix_range_clause(prefix)
+                row = conn.execute(
+                    f"SELECT 1 FROM {table} WHERE {where_clause} LIMIT 1",
+                    params,
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    f"SELECT 1 FROM {table} LIMIT 1"
+                ).fetchone()
+            return row is not None
+
+        try:
+            return self._run_read(_read)
+        except sqlite3.OperationalError:
+            return False
 
     def count_keys_by_chat_prefix(
         self, key_type: str, table: str = "cursorDiskKV"
@@ -421,12 +463,13 @@ class CursorDB:
         def _read(conn: sqlite3.Connection) -> dict[str, int]:
             result: dict[str, int] = {}
             prefix = key_type + ":"
+            where_clause, params = _prefix_range_clause(prefix)
             rows = conn.execute(
                 f"""SELECT SUBSTR(key, {len(prefix) + 1}, 36) AS cid, COUNT(*)
                     FROM {table}
-                    WHERE key LIKE ?
+                    WHERE {where_clause}
                     GROUP BY cid""",
-                (prefix + "%",),
+                params,
             ).fetchall()
             for cid, count in rows:
                 if cid and len(cid) == 36:
@@ -533,9 +576,10 @@ class CursorDB:
         result: dict[str, list[dict]] = {}
 
         def _read(conn: sqlite3.Connection) -> list:
+            where_clause, params = _prefix_range_clause(prefix)
             return conn.execute(
-                "SELECT key, value FROM cursorDiskKV WHERE key LIKE ? ESCAPE '\\' ORDER BY key ASC",
-                (_escape_like_prefix(prefix) + "%",),
+                f"SELECT key, value FROM cursorDiskKV WHERE {where_clause} ORDER BY key ASC",
+                params,
             ).fetchall()
 
         try:
@@ -567,9 +611,10 @@ class CursorDB:
         counts: dict[str, int] = {}
 
         def _read(conn: sqlite3.Connection) -> list:
+            where_clause, params = _prefix_range_clause("composerConvHeaders:")
             return conn.execute(
-                "SELECT key, value FROM cursorDiskKV WHERE key LIKE ?",
-                ("composerConvHeaders:%",),
+                f"SELECT key, value FROM cursorDiskKV WHERE {where_clause}",
+                params,
             ).fetchall()
 
         try:
@@ -687,10 +732,14 @@ class CursorDB:
         Returns the number of rows deleted.
         """
         conn = self._get_write_conn()
-        cur = conn.execute(
-            f"DELETE FROM {table} WHERE key LIKE ? ESCAPE '\\'",
-            (_escape_like_prefix(prefix) + "%",),
-        )
+        if prefix:
+            where_clause, params = _prefix_range_clause(prefix)
+            cur = conn.execute(
+                f"DELETE FROM {table} WHERE {where_clause}",
+                params,
+            )
+        else:
+            cur = conn.execute(f"DELETE FROM {table}")
         conn.commit()
         return cur.rowcount
 
