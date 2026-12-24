@@ -1,12 +1,82 @@
 """Safe SQLite reader/writer for Cursor's state.vscdb databases."""
 
+import atexit
 import json
+import os
 import shutil
+import signal
 import sqlite3
 import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
+
+
+_active_tmp_dirs: set[Path] = set()
+_active_tmp_dirs_lock = threading.Lock()
+_cleanup_handlers_installed: bool = False
+_prev_sig_handlers: dict[int, Any] = {}
+
+
+def _cleanup_active_tmp_dirs() -> None:
+    """Remove every tracked cursaves temp directory."""
+    acquired = _active_tmp_dirs_lock.acquire(blocking=False)
+    try:
+        dirs = list(_active_tmp_dirs)
+        if acquired:
+            _active_tmp_dirs.clear()
+    finally:
+        if acquired:
+            _active_tmp_dirs_lock.release()
+    for d in dirs:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _register_tmp_dir(tmp_dir: Path) -> None:
+    """Track a temp directory and install cleanup handlers once."""
+    _install_cleanup_handlers()
+    with _active_tmp_dirs_lock:
+        _active_tmp_dirs.add(Path(tmp_dir))
+
+
+def _unregister_tmp_dir(tmp_dir: Path) -> None:
+    """Stop tracking a temp directory."""
+    with _active_tmp_dirs_lock:
+        _active_tmp_dirs.discard(Path(tmp_dir))
+
+
+def _handle_termination_signal(signum, frame) -> None:
+    """Clean temp dirs, then chain to the previous signal handler."""
+    _cleanup_active_tmp_dirs()
+    prev = _prev_sig_handlers.get(signum)
+    if callable(prev):
+        prev(signum, frame)
+    elif prev == signal.SIG_DFL:
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+
+def _install_cleanup_handlers() -> None:
+    """Register atexit cleanup and chain SIGTERM/SIGINT on the main thread."""
+    global _cleanup_handlers_installed
+    if _cleanup_handlers_installed:
+        return
+    atexit.register(_cleanup_active_tmp_dirs)
+    if threading.current_thread() is threading.main_thread():
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            try:
+                current = signal.getsignal(signum)
+            except (ValueError, OSError, AttributeError):
+                continue
+            if current == signal.SIG_IGN:
+                continue
+            _prev_sig_handlers[signum] = current
+            try:
+                signal.signal(signum, _handle_termination_signal)
+            except (ValueError, OSError):
+                _prev_sig_handlers.pop(signum, None)
+    _cleanup_handlers_installed = True
 
 
 def _decode_sqlite_text(val: Any) -> Optional[str]:
@@ -147,52 +217,127 @@ class CursorDB:
     All reads are performed on a temporary copy of the database to avoid
     locking conflicts with a running Cursor instance. Writes operate on
     the original file and require Cursor to be closed.
+
+    When ``direct_read_only`` is True, reads first try a live SQLite
+    ``mode=ro`` connection and fall back to a temp copy on lock errors.
     """
 
-    def __init__(self, db_path: Path):
+    def __init__(self, db_path: Path, direct_read_only: bool = False):
         self.db_path = db_path
+        self.direct_read_only = direct_read_only
+        self._using_direct_read = False
         self._tmp_path: Optional[Path] = None
         self._conn: Optional[sqlite3.Connection] = None
+        self._write_conn: Optional[sqlite3.Connection] = None
+
+    @property
+    def is_direct_read(self) -> bool:
+        return self._using_direct_read
+
+    def release_read_conn(self) -> None:
+        """Close the read connection and remove any temp copy."""
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+        self._using_direct_read = False
+        if self._tmp_path is not None:
+            tmp_dir = self._tmp_path.parent
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            _unregister_tmp_dir(tmp_dir)
+            self._tmp_path = None
+
+    def _open_direct_read_conn(self) -> sqlite3.Connection:
+        """Open a live read-only SQLite connection to the original DB."""
+        uri = Path(self.db_path).resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        except Exception:
+            conn.close()
+            raise
+        return conn
+
+    def _open_temp_read_copy(self) -> sqlite3.Connection:
+        """Copy the database to a temp file and open a read connection."""
+        tmp_dir = tempfile.mkdtemp(prefix="cursaves-")
+        tmp_path = Path(tmp_dir)
+        _register_tmp_dir(tmp_path)
+        try:
+            tmp_db = tmp_path / "state.vscdb"
+            shutil.copy2(self.db_path, tmp_db)
+
+            # Also copy WAL and SHM if they exist (needed for recent writes)
+            for suffix in ("-wal", "-shm"):
+                wal_file = self.db_path.parent / (self.db_path.name + suffix)
+                if wal_file.exists():
+                    shutil.copy2(wal_file, tmp_path / (tmp_db.name + suffix))
+
+            self._tmp_path = tmp_db
+            self._conn = sqlite3.connect(str(tmp_db))
+            # Checkpoint WAL into main db for consistent reads
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.OperationalError:
+                pass  # Not in WAL mode, that's fine
+            return self._conn
+        except Exception:
+            if self._tmp_path is None:
+                shutil.rmtree(tmp_path, ignore_errors=True)
+                _unregister_tmp_dir(tmp_path)
+            raise
 
     def _ensure_read_copy(self) -> sqlite3.Connection:
-        """Copy the database to a temp file and open a read-only connection."""
+        """Return a read connection, preferring direct RO when enabled."""
         if self._conn is not None:
             return self._conn
 
         if not self.db_path.exists():
             raise FileNotFoundError(f"Database not found: {self.db_path}")
 
-        # Copy the main db file and any WAL/SHM files
-        tmp_dir = tempfile.mkdtemp(prefix="cursaves-")
-        tmp_db = Path(tmp_dir) / "state.vscdb"
-        shutil.copy2(self.db_path, tmp_db)
+        if self.direct_read_only:
+            conn: Optional[sqlite3.Connection] = None
+            try:
+                conn = self._open_direct_read_conn()
+                self._conn = conn
+                self._using_direct_read = True
+                return conn
+            except sqlite3.OperationalError:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                self._using_direct_read = False
+                self.direct_read_only = False
 
-        # Also copy WAL and SHM if they exist (needed for recent writes)
-        for suffix in ("-wal", "-shm"):
-            wal_file = self.db_path.parent / (self.db_path.name + suffix)
-            if wal_file.exists():
-                shutil.copy2(wal_file, Path(tmp_dir) / (tmp_db.name + suffix))
+        return self._open_temp_read_copy()
 
-        self._tmp_path = tmp_db
-        self._conn = sqlite3.connect(str(tmp_db))
-        # Checkpoint WAL into main db for consistent reads
+    def _run_read(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
+        """Run a read against the current connection, with one lock fallback."""
         try:
-            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        except sqlite3.OperationalError:
-            pass  # Not in WAL mode, that's fine
-        return self._conn
+            return fn(self._ensure_read_copy())
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if (
+                self._using_direct_read
+                and "no such table" not in msg
+                and "no such column" not in msg
+            ):
+                if self._conn is not None:
+                    self._conn.close()
+                    self._conn = None
+                self._using_direct_read = False
+                self.direct_read_only = False
+                return fn(self._ensure_read_copy())
+            raise
 
     def close(self):
         """Close connections and clean up temp files."""
-        if self._conn:
-            self._conn.close()
-            self._conn = None
-        if hasattr(self, "_write_conn") and self._write_conn:
+        self.release_read_conn()
+        if self._write_conn:
             self._write_conn.close()
             self._write_conn = None
-        if self._tmp_path:
-            shutil.rmtree(self._tmp_path.parent, ignore_errors=True)
-            self._tmp_path = None
 
     def __enter__(self):
         return self
@@ -204,8 +349,7 @@ class CursorDB:
 
     def get_item(self, key: str, table: str = "ItemTable") -> Optional[str]:
         """Get a value from the key-value store."""
-        conn = self._ensure_read_copy()
-        try:
+        def _read(conn: sqlite3.Connection) -> Optional[str]:
             row = conn.execute(
                 f"SELECT value FROM {table} WHERE key = ?", (key,)
             ).fetchone()
@@ -215,13 +359,15 @@ class CursorDB:
             if isinstance(val, bytes):
                 return val.decode("utf-8", errors="replace")
             return val
+
+        try:
+            return self._run_read(_read)
         except sqlite3.OperationalError:
             return None
 
     def get_item_binary(self, key: str, table: str = "ItemTable") -> Optional[bytes]:
         """Get a raw binary value from the key-value store."""
-        conn = self._ensure_read_copy()
-        try:
+        def _read(conn: sqlite3.Connection) -> Optional[bytes]:
             row = conn.execute(
                 f"SELECT value FROM {table} WHERE key = ?", (key,)
             ).fetchone()
@@ -231,6 +377,9 @@ class CursorDB:
             if isinstance(val, str):
                 return val.encode("utf-8")
             return val
+
+        try:
+            return self._run_read(_read)
         except sqlite3.OperationalError:
             return None
 
@@ -240,8 +389,7 @@ class CursorDB:
 
     def list_keys(self, prefix: str = "", table: str = "cursorDiskKV") -> list[str]:
         """List all keys in a table, optionally filtered by prefix."""
-        conn = self._ensure_read_copy()
-        try:
+        def _read(conn: sqlite3.Connection) -> list[str]:
             if prefix:
                 rows = conn.execute(
                     f"SELECT key FROM {table} WHERE key LIKE ? ESCAPE '\\'",
@@ -250,6 +398,9 @@ class CursorDB:
             else:
                 rows = conn.execute(f"SELECT key FROM {table}").fetchall()
             return [r[0] for r in rows]
+
+        try:
+            return self._run_read(_read)
         except sqlite3.OperationalError:
             return []
 
@@ -263,9 +414,8 @@ class CursorDB:
 
         Uses a single SQL query — efficient even on large databases.
         """
-        conn = self._ensure_read_copy()
-        result: dict[str, int] = {}
-        try:
+        def _read(conn: sqlite3.Connection) -> dict[str, int]:
+            result: dict[str, int] = {}
             prefix = key_type + ":"
             rows = conn.execute(
                 f"""SELECT SUBSTR(key, {len(prefix) + 1}, 36) AS cid, COUNT(*)
@@ -277,9 +427,12 @@ class CursorDB:
             for cid, count in rows:
                 if cid and len(cid) == 36:
                     result[cid] = count
+            return result
+
+        try:
+            return self._run_read(_read)
         except sqlite3.OperationalError:
-            pass
-        return result
+            return {}
 
     def get_json(self, key: str, table: str = "cursorDiskKV") -> Optional[Any]:
         """Get and parse a JSON value."""
@@ -293,13 +446,15 @@ class CursorDB:
 
     def has_table(self, table_name: str) -> bool:
         """Return True if the named table exists in the database."""
-        conn = self._ensure_read_copy()
-        try:
+        def _read(conn: sqlite3.Connection) -> bool:
             row = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
                 (table_name,),
             ).fetchone()
             return row is not None
+
+        try:
+            return self._run_read(_read)
         except sqlite3.OperationalError:
             return False
 
@@ -310,19 +465,20 @@ class CursorDB:
         are returned. Results are ordered by recency DESC, composerId ASC.
         Malformed or non-dict JSON values are skipped.
         """
-        conn = self._ensure_read_copy()
-        try:
+        def _read(conn: sqlite3.Connection) -> list:
             if include_subagents:
-                rows = conn.execute(
+                return conn.execute(
                     "SELECT composerId, workspaceId, value FROM composerHeaders "
                     "ORDER BY recency DESC, composerId ASC"
                 ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT composerId, workspaceId, value FROM composerHeaders "
-                    "WHERE COALESCE(isSubagent, 0) = 0 "
-                    "ORDER BY recency DESC, composerId ASC"
-                ).fetchall()
+            return conn.execute(
+                "SELECT composerId, workspaceId, value FROM composerHeaders "
+                "WHERE COALESCE(isSubagent, 0) = 0 "
+                "ORDER BY recency DESC, composerId ASC"
+            ).fetchall()
+
+        try:
+            rows = self._run_read(_read)
         except sqlite3.OperationalError:
             return []
 
@@ -351,13 +507,16 @@ class CursorDB:
         """Return composer IDs marked isSubagent=1 in composerHeaders."""
         if not self.has_table("composerHeaders"):
             return set()
-        conn = self._ensure_read_copy()
-        try:
+
+        def _read(conn: sqlite3.Connection) -> set[str]:
             rows = conn.execute(
                 "SELECT composerId FROM composerHeaders "
                 "WHERE COALESCE(isSubagent, 0) = 1"
             ).fetchall()
             return {row[0] for row in rows if row[0]}
+
+        try:
+            return self._run_read(_read)
         except sqlite3.OperationalError:
             return set()
 
@@ -366,14 +525,17 @@ class CursorDB:
 
         Returns {chunk_suffix: parsed_list} for each valid JSON list value.
         """
-        conn = self._ensure_read_copy()
         prefix = f"composerConvHeaders:{composer_id}:"
         result: dict[str, list[dict]] = {}
-        try:
-            rows = conn.execute(
+
+        def _read(conn: sqlite3.Connection) -> list:
+            return conn.execute(
                 "SELECT key, value FROM cursorDiskKV WHERE key LIKE ? ESCAPE '\\' ORDER BY key ASC",
                 (_escape_like_prefix(prefix) + "%",),
             ).fetchall()
+
+        try:
+            rows = self._run_read(_read)
         except sqlite3.OperationalError:
             return {}
 
@@ -398,13 +560,16 @@ class CursorDB:
 
     def get_all_conv_header_counts(self) -> dict[str, int]:
         """Sum composerConvHeaders list lengths grouped by composer ID."""
-        conn = self._ensure_read_copy()
         counts: dict[str, int] = {}
-        try:
-            rows = conn.execute(
+
+        def _read(conn: sqlite3.Connection) -> list:
+            return conn.execute(
                 "SELECT key, value FROM cursorDiskKV WHERE key LIKE ?",
                 ("composerConvHeaders:%",),
             ).fetchall()
+
+        try:
+            rows = self._run_read(_read)
         except sqlite3.OperationalError:
             return {}
 
@@ -431,7 +596,7 @@ class CursorDB:
 
     def _get_write_conn(self) -> sqlite3.Connection:
         """Get or create a connection for write operations on the ORIGINAL database."""
-        if not hasattr(self, "_write_conn") or self._write_conn is None:
+        if self._write_conn is None:
             self._write_conn = sqlite3.connect(str(self.db_path), isolation_level=None)
         return self._write_conn
 
