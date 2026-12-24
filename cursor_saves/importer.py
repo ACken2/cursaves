@@ -1277,7 +1277,7 @@ def _can_fast_skip_snapshot(
     local_data = read_cdb.get_json(f"composerData:{cid}")
     if not isinstance(local_data, dict):
         return False
-    if not (meta_count == 0 or bool(read_cdb.list_keys(f"bubbleId:{cid}:"))):
+    if not (meta_count == 0 or read_cdb.has_key_prefix(f"bubbleId:{cid}:")):
         return False
 
     local_count = db.get_conversation_message_count(
