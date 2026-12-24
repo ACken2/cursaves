@@ -412,6 +412,8 @@ def _compute_snapshot_fingerprint(sf: Path) -> Optional[dict]:
         meta_stat = meta_path.stat()
     except OSError:
         return None
+    if not meta_bytes:
+        return None
 
     if sf.exists():
         archive_paths = [sf]
@@ -424,6 +426,8 @@ def _compute_snapshot_fingerprint(sf: Path) -> Optional[dict]:
     try:
         for path in archive_paths:
             st = path.stat()
+            if st.st_size == 0:
+                return None
             archives.append([path.name, st.st_size, st.st_mtime_ns])
     except OSError:
         return None
@@ -753,8 +757,10 @@ def import_snapshot(
         # Write the main conversation data
         global_cdb.write_json(f"composerData:{composer_id}", composer_data)
 
-        if conflict == "incoming_newer":
+        if conflict in ("new", "incoming_newer"):
             global_cdb.delete_keys_by_prefix(f"composerConvHeaders:{composer_id}:")
+        if conflict == "new":
+            global_cdb.delete_keys_by_prefix(f"bubbleId:{composer_id}:")
         if conv_headers:
             global_cdb.write_json_batch([
                 (f"composerConvHeaders:{composer_id}:{suffix}", chunk)
