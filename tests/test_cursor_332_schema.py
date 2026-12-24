@@ -200,11 +200,13 @@ class CursorSchemaTestCase(unittest.TestCase):
         self.project_dir = self.root / "project"
         self.project_dir.mkdir()
         self.project_path = str(self.project_dir)
+        self.pull_state_path = self.root / "config" / "pull_state.json"
 
         self._patches = [
             patch.object(paths, "get_global_db_path", return_value=self.global_db),
             patch.object(paths, "get_workspace_storage_dir", return_value=self.ws_storage),
             patch.object(paths, "get_snapshots_dir", return_value=self.snapshots_dir),
+            patch.object(paths, "get_pull_state_path", return_value=self.pull_state_path),
         ]
         for p in self._patches:
             p.start()
