@@ -8,6 +8,7 @@ import os
 import platform
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
@@ -287,6 +288,7 @@ def _check_conflict(
     incoming_bubble_ids: set[str],
     incoming_header_ids: Optional[set[str]] = None,
     _cdb: Optional[db.CursorDB] = None,
+    direct_read_only: bool = False,
 ) -> str:
     """Compare local chat state against incoming snapshot.
 
@@ -310,12 +312,12 @@ def _check_conflict(
         local_data = _cdb.get_json(f"composerData:{composer_id}")
         local_conv_headers = _cdb.get_conv_header_chunks(composer_id)
     else:
-        with db.CursorDB(global_db_path) as cdb:
+        with db.CursorDB(global_db_path, direct_read_only=direct_read_only) as cdb:
             local_keys = cdb.list_keys(f"bubbleId:{composer_id}:")
             local_data = cdb.get_json(f"composerData:{composer_id}")
             local_conv_headers = cdb.get_conv_header_chunks(composer_id)
 
-    if not local_keys:
+    if not local_keys or not isinstance(local_data, dict):
         return "new"
 
     if not incoming_bubble_ids:
@@ -346,6 +348,174 @@ def _check_conflict(
         return "incoming_newer"
 
 
+def _load_pull_state() -> dict:
+    """Load the pull verification ledger, or a fresh empty state."""
+    empty = {"version": 1, "verified": {}}
+    state_path = paths.get_pull_state_path()
+    if not state_path.exists():
+        return empty
+    try:
+        data = json.loads(state_path.read_text())
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return empty
+    if not isinstance(data, dict) or not isinstance(data.get("verified"), dict):
+        return empty
+    return data
+
+
+def _save_pull_state(state: dict) -> None:
+    """Atomically persist the pull verification ledger. Failures are ignored."""
+    state_path = paths.get_pull_state_path()
+    tmp_path = None
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=state_path.parent,
+            prefix=".pull_state.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            json.dump(state, f, separators=(",", ":"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, state_path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _read_sidecar_meta(sf: Path) -> Optional[dict]:
+    """Read ``{cid}.meta.json`` without decompressing the snapshot archive."""
+    cid = _extract_composer_id_from_snapshot_path(sf)
+    meta_path = sf.parent / f"{cid}.meta.json"
+    if not meta_path.exists():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text())
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return meta if isinstance(meta, dict) else None
+
+
+def _compute_snapshot_fingerprint(sf: Path) -> Optional[dict]:
+    """Return a size/mtime/hash fingerprint for a snapshot and its sidecar."""
+    cid = _extract_composer_id_from_snapshot_path(sf)
+    meta_path = sf.parent / f"{cid}.meta.json"
+    try:
+        meta_bytes = meta_path.read_bytes()
+        meta_stat = meta_path.stat()
+    except OSError:
+        return None
+
+    if sf.exists():
+        archive_paths = [sf]
+    else:
+        archive_paths = _get_shard_paths(sf)
+    if not archive_paths:
+        return None
+
+    archives = []
+    try:
+        for path in archive_paths:
+            st = path.stat()
+            archives.append([path.name, st.st_size, st.st_mtime_ns])
+    except OSError:
+        return None
+
+    return {
+        "metaSha256": hashlib.sha256(meta_bytes).hexdigest(),
+        "metaSize": meta_stat.st_size,
+        "metaMtimeNs": meta_stat.st_mtime_ns,
+        "archives": archives,
+    }
+
+
+def _is_snapshot_verified_in_ledger(
+    sf: Path, ws_dir: Path, pull_state: Optional[dict]
+) -> bool:
+    """Return True when the ledger fingerprint matches the current snapshot."""
+    if not isinstance(pull_state, dict):
+        return False
+    verified = pull_state.get("verified")
+    if not isinstance(verified, dict):
+        return False
+    fingerprint = _compute_snapshot_fingerprint(sf)
+    if fingerprint is None:
+        return False
+    cid = _extract_composer_id_from_snapshot_path(sf)
+    return verified.get(f"{ws_dir.name}:{cid}") == fingerprint
+
+
+def _read_workspace_registration_state(
+    ws_dir: Path, direct_read_only: bool = False
+) -> tuple[Optional[dict], set[str]]:
+    """Read workspace ItemTable registration once.
+
+    Returns ``(composer_data_dict_or_None, composer_ids)``.
+    """
+    ws_db_path = ws_dir / "state.vscdb"
+    if not ws_db_path.exists():
+        return None, set()
+
+    ids: set[str] = set()
+    composer_data: Optional[dict] = None
+    try:
+        with db.CursorDB(ws_db_path, direct_read_only=direct_read_only) as cdb:
+            data = cdb.get_json("composer.composerData", table="ItemTable")
+            if isinstance(data, dict):
+                composer_data = data
+                for c in data.get("allComposers", []) or []:
+                    if isinstance(c, dict):
+                        cid = c.get("composerId")
+                        if cid:
+                            ids.add(cid)
+                for cid in data.get("selectedComposerIds", []) or []:
+                    if cid:
+                        ids.add(cid)
+                for cid in data.get("lastFocusedComposerIds", []) or []:
+                    if cid:
+                        ids.add(cid)
+            for key in cdb.list_keys(
+                "workbench.panel.composerChatViewPane.", table="ItemTable"
+            ):
+                pane = cdb.get_json(key, table="ItemTable")
+                if isinstance(pane, dict):
+                    for view_key in pane:
+                        if ".view." in view_key:
+                            cid = view_key.rsplit(".", 1)[-1]
+                            if cid:
+                                ids.add(cid)
+    except Exception:
+        return None, set()
+    return composer_data, ids
+
+
+def _release_direct_read(cdb: Optional[db.CursorDB]) -> None:
+    """Release a live read-only handle before backups or writes."""
+    if cdb is not None and cdb.is_direct_read:
+        cdb.release_read_conn()
+
+
+def _probe_has_headers_table(
+    global_db_path: Path,
+    _cdb: Optional[db.CursorDB],
+    direct_read_only: bool,
+) -> bool:
+    """Return whether the global DB has a composerHeaders table."""
+    if _cdb is not None:
+        return _cdb.has_table("composerHeaders")
+    if not global_db_path.exists():
+        return False
+    with db.CursorDB(global_db_path, direct_read_only=direct_read_only) as cdb:
+        return cdb.has_table("composerHeaders")
+
+
 def import_snapshot(
     snapshot_path: Path,
     target_project_path: str,
@@ -353,6 +523,7 @@ def import_snapshot(
     skip_backup: bool = False,
     _on_before_mutate: Optional[Callable[[Path], None]] = None,
     _cdb: Optional[db.CursorDB] = None,
+    _direct_read_only: bool = False,
 ) -> bool:
     """Import a conversation snapshot into Cursor's databases.
 
@@ -410,10 +581,15 @@ def import_snapshot(
     conflict = _check_conflict(
         global_db_path, composer_id, incoming_bubble_ids, incoming_header_ids,
         _cdb=_cdb,
+        direct_read_only=_direct_read_only,
     )
     chat_name = composer_data.get("name", "Untitled")
     source_label = snapshot.get("sourceHost") or snapshot.get("sourceMachine") or "remote"
     snap_count = db.get_conversation_message_count(composer_data, conv_headers)
+    sidecar_meta = _read_sidecar_meta(snapshot_path)
+    meta_last_updated_at = (
+        sidecar_meta.get("lastUpdatedAt") if isinstance(sidecar_meta, dict) else None
+    )
 
     if conflict == "local_ahead":
         if _cdb is not None:
@@ -422,7 +598,7 @@ def import_snapshot(
                 ld, _cdb.get_conv_header_chunks(composer_id)
             )
         else:
-            with db.CursorDB(global_db_path) as cdb:
+            with db.CursorDB(global_db_path, direct_read_only=_direct_read_only) as cdb:
                 ld = cdb.get_json(f"composerData:{composer_id}")
                 local_count = db.get_conversation_message_count(
                     ld, cdb.get_conv_header_chunks(composer_id)
@@ -439,23 +615,44 @@ def import_snapshot(
             if target_workspace_dir is not None
             else find_or_create_workspace(target_path)
         )
-        has_headers_table = False
-        if _cdb is not None:
-            has_headers_table = _cdb.has_table("composerHeaders")
-        elif global_db_path.exists():
-            with db.CursorDB(global_db_path) as cdb:
-                has_headers_table = cdb.has_table("composerHeaders")
+        has_headers_table = _probe_has_headers_table(
+            global_db_path, _cdb, _direct_read_only
+        )
+        ws_composer_data, ws_itemtable_ids = _read_workspace_registration_state(
+            ws_dir, direct_read_only=_direct_read_only
+        )
         if has_headers_table:
-            is_registered = any(
+            in_global = any(
                 h.get("composerId") == composer_id
                 for h in paths._build_global_headers_map(_cdb=_cdb).get(ws_dir.name, [])
             )
+            ws_ok = isinstance(ws_composer_data, dict) and (
+                "allComposers" not in ws_composer_data or composer_id in ws_itemtable_ids
+            )
+            is_registered = in_global and ws_ok
         else:
-            is_registered = composer_id in paths.get_workspace_composer_ids(
-                ws_dir / "state.vscdb"
+            is_registered = isinstance(ws_composer_data, dict) and (
+                composer_id in paths.get_workspace_composer_ids(
+                    ws_dir / "state.vscdb",
+                    _cdb=_cdb,
+                    direct_read_only=_direct_read_only,
+                )
             )
 
         if not is_registered:
+            local_data = None
+            if _cdb is not None:
+                local_data = _cdb.get_json(f"composerData:{composer_id}")
+            elif global_db_path.exists():
+                with db.CursorDB(
+                    global_db_path, direct_read_only=_direct_read_only
+                ) as cdb:
+                    local_data = cdb.get_json(f"composerData:{composer_id}")
+            if not isinstance(local_data, dict):
+                local_data = composer_data
+
+            _release_direct_read(_cdb)
+
             if not skip_backup:
                 if global_db_path.exists():
                     backup_path = db.backup_db(global_db_path)
@@ -464,15 +661,6 @@ def import_snapshot(
                 if ws_db_path.exists():
                     backup_path = db.backup_db(ws_db_path)
                     print(f"  Backed up workspace DB to {backup_path.name}")
-
-            local_data = None
-            if _cdb is not None:
-                local_data = _cdb.get_json(f"composerData:{composer_id}")
-            elif global_db_path.exists():
-                with db.CursorDB(global_db_path) as cdb:
-                    local_data = cdb.get_json(f"composerData:{composer_id}")
-            if not isinstance(local_data, dict):
-                local_data = composer_data
 
             if _on_before_mutate is not None:
                 _on_before_mutate(ws_dir)
@@ -486,7 +674,14 @@ def import_snapshot(
                 finally:
                     write_cdb.close()
 
-            _register_in_workspace(composer_id, local_data or composer_data, ws_dir)
+            _register_in_workspace(
+                composer_id,
+                local_data or composer_data,
+                ws_dir,
+                global_has_headers_table=has_headers_table,
+                direct_read_only=True,
+                meta_last_updated_at=meta_last_updated_at,
+            )
             print(
                 f"  Re-registered: \"{chat_name}\" in workspace {ws_dir.name} "
                 f"({snap_count} msgs)"
@@ -506,7 +701,7 @@ def import_snapshot(
                 ld, _cdb.get_conv_header_chunks(composer_id)
             )
         else:
-            with db.CursorDB(global_db_path) as cdb:
+            with db.CursorDB(global_db_path, direct_read_only=_direct_read_only) as cdb:
                 ld = cdb.get_json(f"composerData:{composer_id}")
                 local_count = db.get_conversation_message_count(
                     ld, cdb.get_conv_header_chunks(composer_id)
@@ -538,6 +733,11 @@ def import_snapshot(
     else:
         ws_dir = find_or_create_workspace(target_path)
     composer_data["workspaceIdentifier"] = _build_workspace_identifier(ws_dir)
+
+    has_headers_table = _probe_has_headers_table(
+        global_db_path, _cdb, _direct_read_only
+    )
+    _release_direct_read(_cdb)
 
     if _on_before_mutate is not None:
         _on_before_mutate(ws_dir)
@@ -615,10 +815,17 @@ def import_snapshot(
         backup_path = db.backup_db(ws_db_path)
         print(f"  Backed up workspace DB to {backup_path.name}")
 
-    _register_in_workspace(composer_id, composer_data, ws_dir)
+    _register_in_workspace(
+        composer_id,
+        composer_data,
+        ws_dir,
+        global_has_headers_table=has_headers_table,
+        direct_read_only=True,
+        meta_last_updated_at=meta_last_updated_at,
+    )
 
     # ── Step 4: Verify writes ─────────────────────────────────────────
-    verify_cdb = db.CursorDB(global_db_path)
+    verify_cdb = db.CursorDB(global_db_path, direct_read_only=True)
     try:
         written = verify_cdb.get_json(f"composerData:{composer_id}")
         if not written:
@@ -868,48 +1075,11 @@ def import_from_snapshot_dir(
 
     Returns (success_count, failure_count).
     """
-    if not force and is_cursor_running():
-        print(
-            "WARNING: Cursor is running. Close Cursor FIRST (Cmd+Q / quit),\n"
-            "then import, then reopen Cursor. If you import while Cursor is\n"
-            "running, Cursor will overwrite the sidebar registration on exit\n"
-            "and the imported chats will disappear.\n"
-            "Use --force to import anyway (not recommended).\n",
-            file=sys.stderr,
-        )
-        return 0, 0
-
-    snapshot_files = list_snapshot_files(snapshot_dir)
-    if not snapshot_files:
-        return 0, 0
-
-    # Back up DBs once for the entire batch (global DB can be multi-GB)
-    global_db_path = paths.get_global_db_path()
-    if global_db_path.exists():
-        backup_path = db.backup_db(global_db_path)
-        print(f"Backed up global DB to {backup_path.name}")
-
-    if target_workspace_dir is not None:
-        ws_dir = target_workspace_dir
-    else:
-        ws_dir = find_or_create_workspace(os.path.normpath(target_project_path))
-    ws_db_path = ws_dir / "state.vscdb"
-    if ws_db_path.exists():
-        backup_path = db.backup_db(ws_db_path)
-        print(f"Backed up workspace DB to {backup_path.name}")
-
-    success = 0
-    failure = 0
-
-    for sf in snapshot_files:
-        print(f"Importing {sf.name}...")
-        if import_snapshot(sf, target_project_path, ws_dir, skip_backup=True):
-            success += 1
-            print(f"  OK")
-        else:
-            failure += 1
-            print(f"  FAILED")
-
+    success, failure, _repos = _import_specs(
+        [(snapshot_dir, target_project_path, target_workspace_dir)],
+        force=force,
+        local_only=False,
+    )
     return success, failure
 
 
@@ -1044,19 +1214,21 @@ def _extract_composer_id_from_snapshot_path(sf: Path) -> str:
     return sf.stem
 
 
-def _can_fast_skip_snapshot(sf: Path, ws_dir: Path, read_cdb: db.CursorDB) -> bool:
+def _can_fast_skip_snapshot(
+    sf: Path,
+    ws_dir: Path,
+    read_cdb: db.CursorDB,
+    *,
+    pull_state: Optional[dict] = None,
+    ws_reg_state: Optional[tuple[Optional[dict], set[str]]] = None,
+) -> bool:
     """Return True when a snapshot can be skipped without decompression.
 
-    All three conditions in the implementation plan must hold.
+    Live SQLite registration and data checks always run, including when the
+    pull-state ledger fingerprint matches.
     """
     cid = _extract_composer_id_from_snapshot_path(sf)
-    meta_path = sf.parent / f"{cid}.meta.json"
-    if not meta_path.exists():
-        return False
-    try:
-        meta = json.loads(meta_path.read_text())
-    except (OSError, json.JSONDecodeError):
-        return False
+    meta = _read_sidecar_meta(sf)
     if not isinstance(meta, dict):
         return False
     message_count = meta.get("messageCount")
@@ -1064,20 +1236,37 @@ def _can_fast_skip_snapshot(sf: Path, ws_dir: Path, read_cdb: db.CursorDB) -> bo
         return False
     meta_count = message_count
 
+    if ws_reg_state is None:
+        ws_composer_data, ws_itemtable_ids = _read_workspace_registration_state(
+            ws_dir, direct_read_only=read_cdb.direct_read_only
+        )
+    else:
+        ws_composer_data, ws_itemtable_ids = ws_reg_state
+
+    if not isinstance(ws_composer_data, dict):
+        return False
+
     conv_header: dict = {}
+    headers_for_ws = paths._build_global_headers_map(_cdb=read_cdb).get(ws_dir.name, [])
+    matched = None
+    for h in headers_for_ws:
+        if h.get("composerId") == cid:
+            matched = h
+            break
+
     if read_cdb.has_table("composerHeaders"):
-        matched = None
-        for h in paths._build_global_headers_map(_cdb=read_cdb).get(ws_dir.name, []):
-            if h.get("composerId") == cid:
-                matched = h
-                break
         if matched is None:
             return False
         conv_header = matched
-    else:
-        if cid not in paths.get_workspace_composer_ids(ws_dir / "state.vscdb"):
+        if "allComposers" in ws_composer_data and cid not in ws_itemtable_ids:
             return False
-        conv_header = {}
+    else:
+        in_headers = matched is not None
+        if cid not in ws_itemtable_ids and not in_headers:
+            return False
+        if "allComposers" in ws_composer_data and cid not in ws_itemtable_ids:
+            return False
+        conv_header = matched if isinstance(matched, dict) else {}
 
     local_data = read_cdb.get_json(f"composerData:{cid}")
     if not isinstance(local_data, dict):
@@ -1095,6 +1284,9 @@ def _can_fast_skip_snapshot(sf: Path, ws_dir: Path, read_cdb: db.CursorDB) -> bo
         _coerce_timestamp_ms(local_data.get("conversationCheckpointLastUpdatedAt")),
     )
 
+    if _is_snapshot_verified_in_ledger(sf, ws_dir, pull_state) and local_count >= meta_count:
+        return True
+
     same_machine = meta.get("sourceMachine") == paths.get_machine_id()
     if same_machine and local_count >= meta_count:
         if "lastUpdatedAt" in meta and local_updated_ms >= _coerce_timestamp_ms(
@@ -1109,24 +1301,26 @@ def _can_fast_skip_snapshot(sf: Path, ws_dir: Path, read_cdb: db.CursorDB) -> bo
     if (
         "lastUpdatedAt" in meta
         and _coerce_timestamp_ms(meta.get("lastUpdatedAt")) > 0
-        and local_count == meta_count
-        and local_updated_ms == _coerce_timestamp_ms(meta.get("lastUpdatedAt"))
+        and local_count >= meta_count
+        and local_updated_ms >= _coerce_timestamp_ms(meta.get("lastUpdatedAt"))
     ):
         return True
 
     return False
 
 
-def import_projects_batch(
-    project_specs: list[tuple[Path, str]],
+def _import_specs(
+    project_specs: list[tuple[Path, str, Optional[Path]]],
+    *,
     force: bool = False,
     local_only: bool = False,
 ) -> tuple[int, int, int]:
-    """Import snapshots for multiple projects with one shared global DB read.
+    """Import snapshots for one or more projects with shared DB reads.
 
     Returns (success_count, failure_count, repos_processed).
     """
-    if not force and is_cursor_running():
+    cursor_running = is_cursor_running()
+    if not force and cursor_running:
         print(
             "WARNING: Cursor is running. Close Cursor FIRST (Cmd+Q / quit),\n"
             "then import, then reopen Cursor. If you import while Cursor is\n"
@@ -1137,6 +1331,10 @@ def import_projects_batch(
         )
         return 0, 0, 0
 
+    use_direct_read = (not force) and (not cursor_running)
+    pull_state = _load_pull_state()
+    pull_state_dirty = False
+
     global_db_path = paths.get_global_db_path()
     global_backed_up = False
     backed_up_workspaces: set[Path] = set()
@@ -1144,10 +1342,13 @@ def import_projects_batch(
     total_success = 0
     total_failure = 0
     repos_processed = 0
+    read_cdb: Optional[db.CursorDB] = None
 
     def _make_before_mutate(cid: str):
         def _ensure_backups(ws_dir: Path) -> None:
             nonlocal global_backed_up
+            if read_cdb is not None and read_cdb.is_direct_read:
+                read_cdb.release_read_conn()
             mutated_cids.add(cid)
             if not global_backed_up and global_db_path.exists():
                 backup_path = db.backup_db(global_db_path)
@@ -1164,18 +1365,26 @@ def import_projects_batch(
 
     try:
         with contextlib.ExitStack() as stack:
-            read_cdb = None
             if global_db_path.exists():
-                read_cdb = stack.enter_context(db.CursorDB(global_db_path))
+                read_cdb = stack.enter_context(
+                    db.CursorDB(global_db_path, direct_read_only=use_direct_read)
+                )
 
-            for snapshot_dir, target_project_path in project_specs:
+            for snapshot_dir, target_project_path, explicit_ws_dir in project_specs:
                 snapshot_files = list_snapshot_files(snapshot_dir)
                 if not snapshot_files:
                     continue
                 repos_processed += 1
-                ws_dir = find_or_create_workspace(
-                    os.path.normpath(target_project_path),
-                    local_only=local_only,
+                ws_dir = (
+                    explicit_ws_dir
+                    if explicit_ws_dir is not None
+                    else find_or_create_workspace(
+                        os.path.normpath(target_project_path),
+                        local_only=local_only,
+                    )
+                )
+                ws_reg_state = _read_workspace_registration_state(
+                    ws_dir, direct_read_only=use_direct_read
                 )
 
                 for sf in snapshot_files:
@@ -1183,7 +1392,13 @@ def import_projects_batch(
                     if (
                         read_cdb is not None
                         and cid not in mutated_cids
-                        and _can_fast_skip_snapshot(sf, ws_dir, read_cdb)
+                        and _can_fast_skip_snapshot(
+                            sf,
+                            ws_dir,
+                            read_cdb,
+                            pull_state=pull_state,
+                            ws_reg_state=ws_reg_state,
+                        )
                     ):
                         print(f"  Skipped: {sf.name} — already up to date")
                         total_success += 1
@@ -1203,22 +1418,58 @@ def import_projects_batch(
                             if (read_cdb is not None and cid not in mutated_cids)
                             else None
                         ),
+                        _direct_read_only=use_direct_read,
                     )
                     if ok:
                         total_success += 1
+                        if cid in mutated_cids:
+                            ws_reg_state = _read_workspace_registration_state(
+                                ws_dir, direct_read_only=use_direct_read
+                            )
+                        fingerprint = _compute_snapshot_fingerprint(sf)
+                        if fingerprint is not None:
+                            verified = pull_state.setdefault("verified", {})
+                            if not isinstance(verified, dict):
+                                verified = {}
+                                pull_state["verified"] = verified
+                            verified[f"{ws_dir.name}:{cid}"] = fingerprint
+                            pull_state_dirty = True
                     else:
                         total_failure += 1
     finally:
         if mutated_cids:
             paths.invalidate_headers_cache()
+        if pull_state_dirty:
+            _save_pull_state(pull_state)
 
     return total_success, total_failure, repos_processed
+
+
+def import_projects_batch(
+    project_specs: list[tuple[Path, str]],
+    force: bool = False,
+    local_only: bool = False,
+) -> tuple[int, int, int]:
+    """Import snapshots for multiple projects with one shared global DB read.
+
+    Returns (success_count, failure_count, repos_processed).
+    """
+    return _import_specs(
+        [(sdir, path, None) for sdir, path in project_specs],
+        force=force,
+        local_only=local_only,
+    )
 
 
 # ── Local workspace copy ───────────────────────────────────────────────
 
 
-def _build_composer_header_entry(composer_id: str, composer_data: dict) -> dict:
+def _build_composer_header_entry(
+    composer_id: str,
+    composer_data: dict,
+    *,
+    meta_last_updated_at: Optional[int] = None,
+) -> dict:
     """Build a composer header entry suitable for both allComposers and
     composer.composerHeaders."""
     sub_ids = (
@@ -1246,9 +1497,14 @@ def _build_composer_header_entry(composer_id: str, composer_data: dict) -> dict:
         "referencedPlans": [],
         "name": composer_data.get("name", "Imported conversation"),
     }
-    last_updated = composer_data.get("lastUpdatedAt")
-    if last_updated is not None:
-        entry["lastUpdatedAt"] = last_updated
+    effective_ts = max(
+        _coerce_timestamp_ms(composer_data.get("lastUpdatedAt")),
+        _coerce_timestamp_ms(meta_last_updated_at),
+    )
+    if effective_ts > 0:
+        entry["lastUpdatedAt"] = effective_ts
+    elif composer_data.get("lastUpdatedAt") is not None:
+        entry["lastUpdatedAt"] = composer_data.get("lastUpdatedAt")
     if "conversationCheckpointLastUpdatedAt" in composer_data:
         entry["conversationCheckpointLastUpdatedAt"] = composer_data.get(
             "conversationCheckpointLastUpdatedAt"
@@ -1307,6 +1563,10 @@ def _register_in_global_headers(
     composer_id: str,
     composer_data: dict,
     ws_dir: Path,
+    *,
+    has_headers_table: Optional[bool] = None,
+    direct_read_only: bool = False,
+    meta_last_updated_at: Optional[int] = None,
 ) -> None:
     """Register a conversation in the global composer.composerHeaders index.
 
@@ -1314,12 +1574,21 @@ def _register_in_global_headers(
     Safe to call on any Cursor version — creates the index if absent.
     """
     global_db_path = paths.get_global_db_path()
-    global_cdb = db.CursorDB(global_db_path)
+    global_cdb = db.CursorDB(global_db_path, direct_read_only=direct_read_only)
     try:
-        entry = _build_composer_header_entry(composer_id, composer_data)
+        entry = _build_composer_header_entry(
+            composer_id,
+            composer_data,
+            meta_last_updated_at=meta_last_updated_at,
+        )
         entry["workspaceIdentifier"] = _build_workspace_identifier(ws_dir)
 
-        if global_cdb.has_table("composerHeaders"):
+        if has_headers_table is None:
+            has_headers_table = global_cdb.has_table("composerHeaders")
+
+        if has_headers_table:
+            if global_cdb.is_direct_read:
+                global_cdb.release_read_conn()
             global_cdb.upsert_composer_header(entry, bump_version=True)
             paths.invalidate_headers_cache()
             return
@@ -1341,6 +1610,8 @@ def _register_in_global_headers(
         if not updated:
             all_composers.append(entry)
         headers["allComposers"] = all_composers
+        if global_cdb.is_direct_read:
+            global_cdb.release_read_conn()
         global_cdb.write_json("composer.composerHeaders", headers, table="ItemTable")
         paths.invalidate_headers_cache()
     finally:
@@ -1351,6 +1622,10 @@ def _register_in_workspace(
     composer_id: str,
     composer_data: dict,
     ws_dir: Path,
+    *,
+    global_has_headers_table: Optional[bool] = None,
+    direct_read_only: bool = False,
+    meta_last_updated_at: Optional[int] = None,
 ) -> bool:
     """Register a conversation in a workspace's sidebar.
 
@@ -1362,7 +1637,7 @@ def _register_in_workspace(
     selectedComposerIds.
     """
     ws_db_path = ws_dir / "state.vscdb"
-    ws_cdb = db.CursorDB(ws_db_path)
+    ws_cdb = db.CursorDB(ws_db_path, direct_read_only=direct_read_only)
     try:
         existing = ws_cdb.get_json("composer.composerData", table="ItemTable")
         if existing is None:
@@ -1376,7 +1651,11 @@ def _register_in_workspace(
             existing_ids = {c.get("composerId") for c in all_composers}
 
             if composer_id not in existing_ids:
-                entry = _build_composer_header_entry(composer_id, composer_data)
+                entry = _build_composer_header_entry(
+                    composer_id,
+                    composer_data,
+                    meta_last_updated_at=meta_last_updated_at,
+                )
                 all_composers.append(entry)
                 existing["allComposers"] = all_composers
 
@@ -1394,17 +1673,30 @@ def _register_in_workspace(
         existing.setdefault("hasMigratedComposerData", True)
         existing.setdefault("hasMigratedMultipleComposers", True)
 
+        if ws_cdb.is_direct_read:
+            ws_cdb.release_read_conn()
         ws_cdb.write_json("composer.composerData", existing, table="ItemTable")
 
-        global_db_path = paths.get_global_db_path()
-        global_has_table = False
-        if global_db_path.exists():
-            with db.CursorDB(global_db_path) as global_cdb:
-                global_has_table = global_cdb.has_table("composerHeaders")
+        global_has_table = global_has_headers_table
+        if global_has_table is None:
+            global_db_path = paths.get_global_db_path()
+            global_has_table = False
+            if global_db_path.exists():
+                with db.CursorDB(
+                    global_db_path, direct_read_only=direct_read_only
+                ) as global_cdb:
+                    global_has_table = global_cdb.has_table("composerHeaders")
 
         # Cursor 3.0+: register in the global headers index
         if is_migrated or global_has_table:
-            _register_in_global_headers(composer_id, composer_data, ws_dir)
+            _register_in_global_headers(
+                composer_id,
+                composer_data,
+                ws_dir,
+                has_headers_table=global_has_table,
+                direct_read_only=direct_read_only,
+                meta_last_updated_at=meta_last_updated_at,
+            )
 
         return True
     finally:
