@@ -15,6 +15,7 @@ from typing import Any, Callable, Optional
 
 _active_tmp_dirs: set[Path] = set()
 _active_tmp_dirs_lock = threading.Lock()
+_cleanup_install_lock = threading.Lock()
 _cleanup_handlers_installed: bool = False
 _prev_sig_handlers: dict[int, Any] = {}
 
@@ -62,21 +63,24 @@ def _install_cleanup_handlers() -> None:
     global _cleanup_handlers_installed
     if _cleanup_handlers_installed:
         return
-    atexit.register(_cleanup_active_tmp_dirs)
-    if threading.current_thread() is threading.main_thread():
-        for signum in (signal.SIGTERM, signal.SIGINT):
-            try:
-                current = signal.getsignal(signum)
-            except (ValueError, OSError, AttributeError):
-                continue
-            if current == signal.SIG_IGN:
-                continue
-            _prev_sig_handlers[signum] = current
-            try:
-                signal.signal(signum, _handle_termination_signal)
-            except (ValueError, OSError):
-                _prev_sig_handlers.pop(signum, None)
-    _cleanup_handlers_installed = True
+    with _cleanup_install_lock:
+        if _cleanup_handlers_installed:
+            return
+        atexit.register(_cleanup_active_tmp_dirs)
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                try:
+                    current = signal.getsignal(signum)
+                except (ValueError, OSError, AttributeError):
+                    continue
+                if current == signal.SIG_IGN or current is _handle_termination_signal:
+                    continue
+                _prev_sig_handlers[signum] = current
+                try:
+                    signal.signal(signum, _handle_termination_signal)
+                except (ValueError, OSError):
+                    _prev_sig_handlers.pop(signum, None)
+        _cleanup_handlers_installed = True
 
 
 def _decode_sqlite_text(val: Any) -> Optional[str]:
