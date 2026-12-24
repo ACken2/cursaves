@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import tempfile
@@ -245,6 +246,7 @@ class IncrementalGitRootTestCase(unittest.TestCase):
         self.project_path = str(self.project_dir)
         self.backend = FakeBackend(has_remote=True)
         self.machine_id = "test-machine"
+        self.pull_state_path = self.root / "config" / "pull_state.json"
 
         self._patches = [
             patch.object(paths, "get_global_db_path", return_value=self.global_db),
@@ -253,6 +255,7 @@ class IncrementalGitRootTestCase(unittest.TestCase):
             patch.object(paths, "get_sync_dir", return_value=self.sync_dir),
             patch.object(paths, "is_sync_repo_initialized", return_value=True),
             patch.object(paths, "get_machine_id", return_value=self.machine_id),
+            patch.object(paths, "get_pull_state_path", return_value=self.pull_state_path),
             patch.object(cli, "get_backend", return_value=self.backend),
         ]
         for p in self._patches:
@@ -385,9 +388,9 @@ class IncrementalGitRootTestCase(unittest.TestCase):
         opens = []
         orig_init = db.CursorDB.__init__
 
-        def counting_init(cdb_self, db_path):
+        def counting_init(cdb_self, db_path, *args, **kwargs):
             opens.append(Path(db_path))
-            orig_init(cdb_self, db_path)
+            orig_init(cdb_self, db_path, *args, **kwargs)
 
         return opens, counting_init
 
@@ -1193,6 +1196,584 @@ class TestCliFlagValidation(IncrementalGitRootTestCase):
             with self.assertRaises(SystemExit) as cm:
                 cli.main()
         self.assertEqual(cm.exception.code, 2)
+
+
+class TestDirectReadAndCleanup(IncrementalGitRootTestCase):
+    def test_direct_read_only_avoids_temp_dirs_and_keeps_missing_table(self):
+        tmp_before = list_cursaves_tmp_dirs()
+        with db.CursorDB(self.global_db, direct_read_only=True) as cdb:
+            self.assertTrue(cdb.has_table("composerHeaders"))
+            self.assertTrue(cdb.is_direct_read)
+            self.assertIsNone(cdb._tmp_path)
+        self.assertEqual(list_cursaves_tmp_dirs() - tmp_before, set())
+
+        legacy = self.root / "legacy.vscdb"
+        conn = _connect(legacy)
+        conn.commit()
+        conn.close()
+        tmp_before = list_cursaves_tmp_dirs()
+        with db.CursorDB(legacy, direct_read_only=True) as cdb:
+            self.assertEqual(cdb.get_composer_headers(), [])
+            self.assertTrue(cdb.is_direct_read)
+            self.assertIsNone(cdb._tmp_path)
+        self.assertEqual(list_cursaves_tmp_dirs() - tmp_before, set())
+
+    def test_direct_read_falls_back_on_lock_and_force_uses_temp_copy(self):
+        tmp_before = list_cursaves_tmp_dirs()
+        with patch.object(
+            db.CursorDB,
+            "_open_direct_read_conn",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            with db.CursorDB(self.global_db, direct_read_only=True) as cdb:
+                self.assertTrue(cdb.has_table("ItemTable"))
+                self.assertFalse(cdb.is_direct_read)
+                self.assertIsNotNone(cdb._tmp_path)
+        self.assertEqual(list_cursaves_tmp_dirs() - tmp_before, set())
+
+        with db.CursorDB(self.global_db, direct_read_only=True) as cdb:
+            self.assertTrue(cdb.has_table("composerHeaders"))
+            self.assertTrue(cdb.is_direct_read)
+
+            class LockedConn:
+                def __init__(self, conn):
+                    self._conn = conn
+
+                def execute(self, *args, **kwargs):
+                    raise sqlite3.OperationalError("database is locked")
+
+                def close(self):
+                    self._conn.close()
+
+            cdb._conn = LockedConn(cdb._conn)
+            self.assertTrue(cdb.has_table("composerHeaders"))
+            self.assertFalse(cdb.is_direct_read)
+            self.assertIsNotNone(cdb._tmp_path)
+
+        seen_direct = []
+        orig_init = db.CursorDB.__init__
+
+        def tracking_init(cdb_self, db_path, *args, **kwargs):
+            orig_init(cdb_self, db_path, *args, **kwargs)
+            seen_direct.append(cdb_self.direct_read_only)
+
+        git_root = self.root / "force-root"
+        repo = init_git_repo(git_root / "force-repo", remote="git@github.com:acme/force.git")
+        chat_id = "25252525-2525-2525-2525-252525252525"
+        helper = TestPullFastSkipAndLedger()
+        snap, meta = helper._remote_snapshot(chat_id, str(repo), include_meta_ts=True)
+        self._write_snapshot_files(meta["projectIdentifier"], chat_id, snap, meta)
+        with patch.object(db.CursorDB, "__init__", tracking_init), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=True, project=None)
+            )
+        self.assertTrue(seen_direct)
+        self.assertIn(False, seen_direct)
+
+    def test_atexit_and_signal_cleanup_chains_previous_handler(self):
+        tmp_before = list_cursaves_tmp_dirs()
+        cdb = db.CursorDB(self.global_db)
+        try:
+            self.assertTrue(cdb.has_table("composerHeaders"))
+            created = list_cursaves_tmp_dirs() - tmp_before
+            self.assertTrue(created)
+            db._cleanup_active_tmp_dirs()
+            self.assertEqual(list_cursaves_tmp_dirs() - tmp_before, set())
+        finally:
+            cdb.close()
+
+        prev_term = signal.getsignal(signal.SIGTERM)
+        prev_int = signal.getsignal(signal.SIGINT)
+        called = []
+
+        def prev_handler(signum, frame):
+            called.append(signum)
+
+        db._cleanup_handlers_installed = False
+        db._prev_sig_handlers.clear()
+        signal.signal(signal.SIGTERM, prev_handler)
+        signal.signal(signal.SIGINT, prev_handler)
+        cdb = db.CursorDB(self.global_db)
+        try:
+            self.assertTrue(cdb.has_table("ItemTable"))
+            created = list_cursaves_tmp_dirs() - tmp_before
+            self.assertTrue(created)
+            db._handle_termination_signal(signal.SIGTERM, None)
+            self.assertEqual(list_cursaves_tmp_dirs() - tmp_before, set())
+            self.assertEqual(called, [signal.SIGTERM])
+            db._handle_termination_signal(signal.SIGINT, None)
+            self.assertEqual(called, [signal.SIGTERM, signal.SIGINT])
+        finally:
+            cdb.close()
+            signal.signal(signal.SIGTERM, prev_term)
+            signal.signal(signal.SIGINT, prev_int)
+            db._cleanup_handlers_installed = False
+            db._prev_sig_handlers.clear()
+
+
+class TestPullFastSkipAndLedger(IncrementalGitRootTestCase):
+    def _remote_snapshot(
+        self,
+        composer_id: str,
+        project_path: str,
+        *,
+        name: str = "Remote",
+        bubble_ids: list[str] | None = None,
+        composer_ts: int | None = 1_700_000_000_000,
+        meta_ts: int | None = 1_700_000_500_000,
+        source_machine: str = "remote-machine",
+        source_project_path: str | None = None,
+        include_meta_ts: bool = True,
+    ) -> tuple[dict, dict]:
+        bubble_ids = bubble_ids or ["b1", "b2"]
+        source_path = source_project_path or os.path.normpath(project_path)
+        composer_data = {
+            "composerId": composer_id,
+            "name": name,
+            "createdAt": 1_699_000_000_000,
+            "fullConversationHeadersOnly": [
+                {"bubbleId": bid, "type": 1} for bid in bubble_ids
+            ],
+            "unifiedMode": "agent",
+        }
+        if composer_ts is not None:
+            composer_data["lastUpdatedAt"] = composer_ts
+        snapshot = {
+            "version": 3,
+            "exportedAt": "2026-01-01T00:00:00+00:00",
+            "sourceMachine": source_machine,
+            "sourceProjectPath": source_path,
+            "projectIdentifier": paths.get_project_identifier(project_path),
+            "composerId": composer_id,
+            "composerData": composer_data,
+            "contentBlobs": {},
+            "bubbleEntries": {
+                bid: {"text": f"msg {bid}", "bubbleId": bid} for bid in bubble_ids
+            },
+            "checkpoints": {},
+            "agentBlobs": {},
+            "messageContexts": {},
+            "convHeaders": {"000000": header_chunk(bubble_ids)},
+        }
+        meta = {
+            "composerId": composer_id,
+            "name": name,
+            "messageCount": len(bubble_ids),
+            "exportedAt": snapshot["exportedAt"],
+            "sourceMachine": source_machine,
+            "sourceProjectPath": source_path,
+            "projectIdentifier": snapshot["projectIdentifier"],
+            "version": 3,
+            "shardCount": None,
+        }
+        if include_meta_ts:
+            meta["lastUpdatedAt"] = meta_ts
+        return snapshot, meta
+
+    def test_meta_last_updated_propagates_and_stateless_fast_skip(self):
+        git_root = self.root / "meta-ts-root"
+        repo = init_git_repo(git_root / "meta-repo", remote="git@github.com:acme/meta.git")
+        chat_id = "26262626-2626-2626-2626-262626262626"
+        snap, meta = self._remote_snapshot(
+            chat_id,
+            str(repo),
+            composer_ts=1_700_000_000_000,
+            meta_ts=1_700_000_500_000,
+            source_project_path="/remote/other/meta-repo",
+        )
+        self._write_snapshot_files(meta["projectIdentifier"], chat_id, snap, meta)
+
+        with patch.object(importer, "is_cursor_running", return_value=False), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=False, project=None)
+            )
+
+        row = fetch_composer_header_row(self.global_db, chat_id)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["lastUpdatedAt"], 1_700_000_500_000)
+        value = json.loads(row["value"])
+        self.assertEqual(value["lastUpdatedAt"], 1_700_000_500_000)
+
+        if self.pull_state_path.exists():
+            self.pull_state_path.write_text('{"version":1,"verified":{}}')
+        paths.invalidate_headers_cache()
+        with patch.object(importer, "is_cursor_running", return_value=False), patch.object(
+            importer, "read_snapshot_file", side_effect=AssertionError("decompressed")
+        ), patch.object(db, "backup_db", side_effect=AssertionError("backup")), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=False, project=None)
+            )
+
+        repair_id = "27272727-2727-2727-2727-272727272727"
+        ws_id = linux_workspace_id(str(repo))
+        self._seed_chat(
+            repair_id,
+            ws_id,
+            str(repo),
+            name="Repair ts",
+            last_updated_at=1_700_000_000_000,
+        )
+        conn = sqlite3.connect(str(self.global_db))
+        conn.execute("DELETE FROM composerHeaders WHERE composerId = ?", (repair_id,))
+        conn.commit()
+        conn.close()
+        snap_r, meta_r = self._remote_snapshot(
+            repair_id,
+            str(repo),
+            name="Repair ts",
+            composer_ts=1_700_000_000_000,
+            meta_ts=1_700_000_900_000,
+        )
+        self._write_snapshot_files(meta_r["projectIdentifier"], repair_id, snap_r, meta_r)
+        paths.invalidate_headers_cache()
+        with patch.object(importer, "is_cursor_running", return_value=False), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=False, project=None)
+            )
+        repaired = fetch_composer_header_row(self.global_db, repair_id)
+        self.assertIsNotNone(repaired)
+        self.assertEqual(repaired["lastUpdatedAt"], 1_700_000_900_000)
+
+    def test_cross_machine_local_ahead_fast_skip(self):
+        git_root = self.root / "ahead-root"
+        repo = init_git_repo(git_root / "ahead-repo", remote="git@github.com:acme/ahead.git")
+        chat_id = "28282828-2828-2828-2828-282828282828"
+        ws_id = linux_workspace_id(str(repo))
+        make_workspace(self.ws_storage, ws_id, str(repo), selected_ids=[chat_id])
+        self._seed_chat(
+            chat_id,
+            ws_id,
+            str(repo),
+            name="Ahead",
+            bubble_ids=["b1", "b2", "b3"],
+            last_updated_at=1_700_000_800_000,
+        )
+        snap, meta = self._remote_snapshot(
+            chat_id,
+            str(repo),
+            name="Ahead",
+            bubble_ids=["b1", "b2"],
+            composer_ts=1_700_000_000_000,
+            meta_ts=1_700_000_000_000,
+            source_machine="other-host",
+        )
+        self._write_snapshot_files(meta["projectIdentifier"], chat_id, snap, meta)
+        with patch.object(importer, "is_cursor_running", return_value=False), patch.object(
+            importer, "read_snapshot_file", side_effect=AssertionError("decompressed")
+        ), patch.object(db, "backup_db", side_effect=AssertionError("backup")), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=False, project=None)
+            )
+
+    def test_legacy_ledger_fast_skip_invalidation_and_live_repair(self):
+        git_root = self.root / "ledger-root"
+        repo = init_git_repo(
+            git_root / "ledger-repo", remote="git@github.com:acme/ledger.git"
+        )
+        chat_id = "29292929-2929-2929-2929-292929292929"
+        snap, meta = self._remote_snapshot(
+            chat_id,
+            str(repo),
+            include_meta_ts=False,
+            composer_ts=1_700_000_000_000,
+        )
+        snap_path = self._write_snapshot_files(
+            meta["projectIdentifier"], chat_id, snap, meta
+        )
+        with patch.object(importer, "is_cursor_running", return_value=False), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=False, project=None)
+            )
+        self.assertTrue(self.pull_state_path.exists())
+        state = json.loads(self.pull_state_path.read_text())
+        self.assertEqual(state.get("version"), 1)
+        self.assertTrue(state.get("verified"))
+
+        with patch.object(importer, "is_cursor_running", return_value=False), patch.object(
+            importer, "read_snapshot_file", side_effect=AssertionError("decompressed")
+        ), patch.object(db, "backup_db", side_effect=AssertionError("backup")), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=False, project=None)
+            )
+
+        self.pull_state_path.write_text("{not-json")
+        with patch.object(importer, "is_cursor_running", return_value=False), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=False, project=None)
+            )
+        self.assertIsNotNone(get_kv(self.global_db, f"composerData:{chat_id}"))
+
+        with patch.object(importer, "is_cursor_running", return_value=False), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=False, project=None)
+            )
+        meta_path = snap_path.parent / f"{chat_id}.meta.json"
+        meta_obj = json.loads(meta_path.read_text())
+        meta_obj["name"] = "Changed"
+        meta_path.write_text(json.dumps(meta_obj, indent=2))
+        with patch.object(importer, "is_cursor_running", return_value=False), patch.object(
+            importer, "read_snapshot_file", wraps=importer.read_snapshot_file
+        ) as reader, patch("sys.stdout"), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=False, project=None)
+            )
+        self.assertTrue(reader.called)
+
+        with patch.object(importer, "is_cursor_running", return_value=False), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=False, project=None)
+            )
+        conn = sqlite3.connect(str(self.global_db))
+        conn.execute("DELETE FROM composerHeaders WHERE composerId = ?", (chat_id,))
+        conn.commit()
+        conn.close()
+        paths.invalidate_headers_cache()
+        backups = []
+        orig_backup = db.backup_db
+
+        def tracking_backup(db_path, keep=2):
+            backups.append(Path(db_path))
+            return orig_backup(db_path, keep=keep)
+
+        with patch.object(importer, "is_cursor_running", return_value=False), patch.object(
+            db, "backup_db", side_effect=tracking_backup
+        ), patch("sys.stdout"), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=False, project=None)
+            )
+        self.assertIsNotNone(fetch_composer_header_row(self.global_db, chat_id))
+        self.assertEqual(len([p for p in backups if p == self.global_db]), 1)
+
+        conn = sqlite3.connect(str(self.global_db))
+        conn.execute(
+            "DELETE FROM cursorDiskKV WHERE key = ?", (f"composerData:{chat_id}",)
+        )
+        conn.commit()
+        conn.close()
+        paths.invalidate_headers_cache()
+        with patch.object(importer, "is_cursor_running", return_value=False), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=False, project=None)
+            )
+        self.assertIsNotNone(get_kv(self.global_db, f"composerData:{chat_id}"))
+
+        put_kv(
+            self.global_db,
+            f"composerData:{chat_id}",
+            {
+                "composerId": chat_id,
+                "name": "Remote",
+                "createdAt": 1_699_000_000_000,
+                "fullConversationHeadersOnly": [{"bubbleId": "b1", "type": 1}],
+                "unifiedMode": "agent",
+                "lastUpdatedAt": 1_700_000_000_000,
+            },
+        )
+        conn = sqlite3.connect(str(self.global_db))
+        conn.execute(
+            "DELETE FROM cursorDiskKV WHERE key = ?",
+            (f"bubbleId:{chat_id}:b2",),
+        )
+        conn.execute(
+            "DELETE FROM cursorDiskKV WHERE key = ?",
+            (f"composerConvHeaders:{chat_id}:000000",),
+        )
+        conn.commit()
+        conn.close()
+        put_kv(
+            self.global_db,
+            f"composerConvHeaders:{chat_id}:000000",
+            header_chunk(["b1"]),
+        )
+        paths.invalidate_headers_cache()
+        with patch.object(importer, "is_cursor_running", return_value=False), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=False, project=None)
+            )
+        self.assertIsNotNone(get_kv(self.global_db, f"bubbleId:{chat_id}:b2"))
+
+    def test_single_repo_pull_noop_lazy_backup_and_no_temp_copies(self):
+        chat_id = "30303030-3030-3030-3030-303030303030"
+        remote_path = "/remote/other/project"
+        snap, meta = self._remote_snapshot(
+            chat_id,
+            self.project_path,
+            source_project_path=remote_path,
+            composer_ts=1_700_000_000_000,
+            meta_ts=1_700_000_500_000,
+        )
+        self._write_snapshot_files(meta["projectIdentifier"], chat_id, snap, meta)
+
+        tmp_before = list_cursaves_tmp_dirs()
+        with patch.object(importer, "is_cursor_running", return_value=False), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(self._pull_args(force=False, project=self.project_path))
+        self.assertIsNotNone(get_kv(self.global_db, f"composerData:{chat_id}"))
+        written = get_kv(self.global_db, f"composerData:{chat_id}")
+        self.assertEqual(written["name"], "Remote")
+        self.assertEqual(list_cursaves_tmp_dirs() - tmp_before, set())
+
+        backups_before = list(self.global_db.parent.glob("state.backup_*"))
+        with patch.object(importer, "is_cursor_running", return_value=False), patch.object(
+            importer, "read_snapshot_file", side_effect=AssertionError("decompressed")
+        ), patch.object(db, "backup_db", side_effect=AssertionError("backup")), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(self._pull_args(force=False, project=self.project_path))
+        self.assertEqual(
+            list(self.global_db.parent.glob("state.backup_*")), backups_before
+        )
+        self.assertEqual(list_cursaves_tmp_dirs() - tmp_before, set())
+
+        ws_id = linux_workspace_id(self.project_path)
+        ws_dir = self.ws_storage / ws_id
+        self.assertTrue(ws_dir.is_dir())
+        with patch.object(importer, "is_cursor_running", return_value=False), patch.object(
+            importer, "read_snapshot_file", side_effect=AssertionError("decompressed")
+        ), patch.object(db, "backup_db", side_effect=AssertionError("backup")), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(
+                    force=False, project=self.project_path, workspace=ws_id
+                )
+            )
+
+        new_id = "31313131-3131-3131-3131-313131313131"
+        snap2, meta2 = self._remote_snapshot(
+            new_id,
+            self.project_path,
+            name="Second",
+            source_project_path=remote_path,
+        )
+        self._write_snapshot_files(meta2["projectIdentifier"], new_id, snap2, meta2)
+        backups = []
+        orig_backup = db.backup_db
+
+        def tracking_backup(db_path, keep=2):
+            backups.append(Path(db_path))
+            return orig_backup(db_path, keep=keep)
+
+        temp_copies = []
+        orig_temp = db.CursorDB._open_temp_read_copy
+
+        def tracking_temp(cdb_self):
+            temp_copies.append(Path(cdb_self.db_path))
+            return orig_temp(cdb_self)
+
+        with patch.object(importer, "is_cursor_running", return_value=False), patch.object(
+            db, "backup_db", side_effect=tracking_backup
+        ), patch.object(
+            db.CursorDB, "_open_temp_read_copy", tracking_temp
+        ), patch("sys.stdout"), patch("sys.stderr"):
+            cli.cmd_pull(self._pull_args(force=False, project=self.project_path))
+        self.assertIsNotNone(get_kv(self.global_db, f"composerData:{new_id}"))
+        self.assertEqual(len([p for p in backups if p == self.global_db]), 1)
+        self.assertEqual(temp_copies, [])
+        self.assertEqual(list_cursaves_tmp_dirs() - tmp_before, set())
+
+    def test_partially_deleted_chat_purges_stale_chunks_and_bubbles(self):
+        git_root = self.root / "partial-delete-root"
+        repo = init_git_repo(
+            git_root / "partial-repo", remote="git@github.com:acme/partial.git"
+        )
+        chat_id = "32323232-3232-3232-3232-323232323232"
+        snap, meta = self._remote_snapshot(
+            chat_id,
+            str(repo),
+            bubble_ids=["b1", "b2"],
+            include_meta_ts=True,
+        )
+        self._write_snapshot_files(meta["projectIdentifier"], chat_id, snap, meta)
+        with patch.object(importer, "is_cursor_running", return_value=False), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=False, project=None)
+            )
+
+        # Simulate partial deletion: composerData removed, stale chunk and orphan bubble remain.
+        conn = sqlite3.connect(str(self.global_db))
+        conn.execute(
+            "DELETE FROM cursorDiskKV WHERE key = ?", (f"composerData:{chat_id}",)
+        )
+        conn.commit()
+        conn.close()
+        put_kv(
+            self.global_db,
+            f"composerConvHeaders:{chat_id}:000099",
+            header_chunk(["orphan-stale"]),
+        )
+        put_kv(
+            self.global_db,
+            f"bubbleId:{chat_id}:orphan-stale",
+            {"bubbleId": "orphan-stale", "text": "phantom"},
+        )
+        paths.invalidate_headers_cache()
+
+        with patch.object(importer, "is_cursor_running", return_value=False), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=False, project=None)
+            )
+
+        self.assertIsNotNone(get_kv(self.global_db, f"composerData:{chat_id}"))
+        self.assertIsNotNone(get_kv(self.global_db, f"bubbleId:{chat_id}:b1"))
+        self.assertIsNotNone(get_kv(self.global_db, f"bubbleId:{chat_id}:b2"))
+        self.assertIsNone(
+            get_kv(self.global_db, f"composerConvHeaders:{chat_id}:000099")
+        )
+        self.assertIsNone(get_kv(self.global_db, f"bubbleId:{chat_id}:orphan-stale"))
+
+        with patch.object(importer, "is_cursor_running", return_value=False), patch.object(
+            importer, "read_snapshot_file", side_effect=AssertionError("decompressed")
+        ), patch.object(db, "backup_db", side_effect=AssertionError("backup")), patch(
+            "sys.stdout"
+        ), patch("sys.stderr"):
+            cli.cmd_pull(
+                self._pull_args(git_root=str(git_root), force=False, project=None)
+            )
+
+    def test_empty_snapshot_or_meta_returns_none_fingerprint(self):
+        snap_dir = self.snapshots_dir / "empty-fp-proj"
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        cid = "33333333-3333-3333-3333-333333333333"
+        sf = snap_dir / f"{cid}.json.gz"
+        meta_path = snap_dir / f"{cid}.meta.json"
+
+        meta_path.write_bytes(b"")
+        sf.write_bytes(b"nonempty")
+        self.assertIsNone(importer._compute_snapshot_fingerprint(sf))
+
+        meta_path.write_text('{"composerId":"33333333-3333-3333-3333-333333333333"}')
+        sf.write_bytes(b"")
+        self.assertIsNone(importer._compute_snapshot_fingerprint(sf))
 
 
 if __name__ == "__main__":

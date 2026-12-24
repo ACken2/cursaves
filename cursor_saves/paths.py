@@ -371,7 +371,11 @@ def invalidate_headers_cache():
     _global_headers_cache = None
 
 
-def get_workspace_composer_ids(ws_db_path: Path) -> list[str]:
+def get_workspace_composer_ids(
+    ws_db_path: Path,
+    _cdb: Optional["db.CursorDB"] = None,
+    direct_read_only: bool = False,
+) -> list[str]:
     """Extract all composer IDs associated with a workspace.
 
     Combines multiple sources for maximum coverage:
@@ -383,6 +387,8 @@ def get_workspace_composer_ids(ws_db_path: Path) -> list[str]:
     3. Workspace DB allComposers (Cursor 2.x fallback)
 
     Returns deduplicated IDs.
+
+    Pass an open CursorDB via _cdb to reuse the caller's global handle.
     """
     from . import db
 
@@ -390,7 +396,7 @@ def get_workspace_composer_ids(ws_db_path: Path) -> list[str]:
     ws_hash = ws_db_path.parent.name
 
     # Source 1: global headers index (Cursor 3.0+)
-    headers_map = _build_global_headers_map()
+    headers_map = _build_global_headers_map(_cdb=_cdb)
     for entry in headers_map.get(ws_hash, []):
         cid = entry.get("composerId")
         if cid:
@@ -398,7 +404,7 @@ def get_workspace_composer_ids(ws_db_path: Path) -> list[str]:
 
     # Source 2+3: workspace DB
     try:
-        with db.CursorDB(ws_db_path) as cdb:
+        with db.CursorDB(ws_db_path, direct_read_only=direct_read_only) as cdb:
             data = cdb.get_json("composer.composerData", table="ItemTable")
             if not data:
                 return list(ids)
@@ -490,6 +496,16 @@ def resolve_workspace(selector: str) -> Optional[dict]:
             return ws
 
     return None
+
+
+def get_config_dir() -> Path:
+    """Return the cursaves config directory (~/.config/cursaves/)."""
+    return Path.home() / ".config" / "cursaves"
+
+
+def get_pull_state_path() -> Path:
+    """Return the path to the pull verification ledger."""
+    return get_config_dir() / "pull_state.json"
 
 
 def get_sync_dir() -> Path:
