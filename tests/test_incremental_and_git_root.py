@@ -1776,5 +1776,454 @@ class TestPullFastSkipAndLedger(IncrementalGitRootTestCase):
         self.assertIsNone(importer._compute_snapshot_fingerprint(sf))
 
 
+class TestIndexedPrefixQueries(IncrementalGitRootTestCase):
+    TABLES = ("cursorDiskKV", "ItemTable")
+
+    def _open_kv_db(self, db_path: Path) -> sqlite3.Connection:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE, value BLOB)")
+        conn.execute("CREATE TABLE IF NOT EXISTS cursorDiskKV (key TEXT UNIQUE, value BLOB)")
+        return conn
+
+    def _insert_key(self, db_path: Path, key, table: str = "cursorDiskKV") -> None:
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            f"INSERT OR REPLACE INTO {table} (key, value) VALUES (?, ?)",
+            (key, b"v"),
+        )
+        conn.commit()
+        conn.close()
+
+    def _remaining_keys(self, db_path: Path, table: str = "cursorDiskKV") -> list:
+        conn = sqlite3.connect(str(db_path))
+        rows = [r[0] for r in conn.execute(f"SELECT key FROM {table} ORDER BY key ASC")]
+        conn.close()
+        return rows
+
+    def _assert_indexed_plan(
+        self,
+        conn: sqlite3.Connection,
+        sql: str,
+        params: tuple = (),
+        *,
+        ordered: bool = False,
+    ) -> None:
+        details = [
+            row[-1] for row in conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
+        ]
+        self.assertTrue(details, msg=sql)
+        self.assertTrue(
+            any("SEARCH" in detail and "USING " in detail for detail in details),
+            msg=details,
+        )
+        self.assertFalse(any("SCAN" in detail for detail in details), msg=details)
+        if ordered:
+            self.assertFalse(
+                any("USE TEMP B-TREE FOR ORDER BY" in detail for detail in details),
+                msg=details,
+            )
+
+    def test_explain_query_plan_uses_key_index(self):
+        conn = sqlite3.connect(":memory:")
+        for table in self.TABLES:
+            conn.execute(f"CREATE TABLE {table} (key TEXT UNIQUE, value BLOB)")
+
+        ascii_prefix = "bubbleId:aaaaaaaa-1111-1111-1111-111111111111:"
+        max_prefix = "\U0010ffff"
+        ascii_clause, ascii_params = db._prefix_range_clause(ascii_prefix)
+        max_clause, max_params = db._prefix_range_clause(max_prefix)
+        count_prefix = "bubbleId:"
+        count_clause, count_params = db._prefix_range_clause(count_prefix)
+        chunk_prefix = "composerConvHeaders:aaaaaaaa-1111-1111-1111-111111111111:"
+        chunk_clause, chunk_params = db._prefix_range_clause(chunk_prefix)
+        all_clause, all_params = db._prefix_range_clause("composerConvHeaders:")
+
+        for table in self.TABLES:
+            self._assert_indexed_plan(
+                conn,
+                f"SELECT key FROM {table} WHERE {ascii_clause} ORDER BY key ASC",
+                ascii_params,
+                ordered=True,
+            )
+            self._assert_indexed_plan(
+                conn,
+                f"SELECT 1 FROM {table} WHERE {ascii_clause} LIMIT 1",
+                ascii_params,
+            )
+            self._assert_indexed_plan(
+                conn,
+                f"SELECT key FROM {table} WHERE {max_clause} ORDER BY key ASC",
+                max_params,
+                ordered=True,
+            )
+            self._assert_indexed_plan(
+                conn,
+                f"SELECT 1 FROM {table} WHERE {max_clause} LIMIT 1",
+                max_params,
+            )
+            self._assert_indexed_plan(
+                conn,
+                f"""SELECT SUBSTR(key, {len(count_prefix) + 1}, 36) AS cid, COUNT(*)
+                    FROM {table}
+                    WHERE {count_clause}
+                    GROUP BY cid""",
+                count_params,
+            )
+            self._assert_indexed_plan(
+                conn,
+                f"SELECT key, value FROM {table} WHERE {chunk_clause} ORDER BY key ASC",
+                chunk_params,
+                ordered=True,
+            )
+            self._assert_indexed_plan(
+                conn,
+                f"SELECT key, value FROM {table} WHERE {all_clause}",
+                all_params,
+            )
+            self._assert_indexed_plan(
+                conn,
+                f"DELETE FROM {table} WHERE {ascii_clause}",
+                ascii_params,
+            )
+            self._assert_indexed_plan(
+                conn,
+                f"DELETE FROM {table} WHERE {max_clause}",
+                max_params,
+            )
+        conn.close()
+
+    def test_prefix_range_bounds_unicode_and_empty(self):
+        with self.assertRaises(ValueError):
+            db._prefix_range_bounds("")
+        self.assertEqual(db._prefix_range_bounds("abc:"), ("abc:", "abc;"))
+        self.assertEqual(db._prefix_range_bounds("x\ud7ff"), ("x\ud7ff", "x\ue000"))
+        self.assertEqual(
+            db._prefix_range_bounds("x\ud7ff\U0010ffff"),
+            ("x\ud7ff\U0010ffff", "x\ue000"),
+        )
+        self.assertEqual(db._prefix_range_bounds("a\U0010ffff"), ("a\U0010ffff", "b"))
+        self.assertEqual(db._prefix_range_bounds("\U0010ffff"), ("\U0010ffff", None))
+        self.assertEqual(
+            db._prefix_range_bounds("\U0010ffff\U0010ffff"),
+            ("\U0010ffff\U0010ffff", None),
+        )
+        self.assertEqual(
+            db._prefix_range_clause("\U0010ffff"),
+            ("key >= ? AND key < X''", ("\U0010ffff",)),
+        )
+
+    def test_ascii_adjacency_and_case_sensitivity(self):
+        kv_db = self.root / "ascii.vscdb"
+        conn = self._open_kv_db(kv_db)
+        conn.commit()
+        conn.close()
+        for key in ("abc", "abc:1", "abc;", "bubbleId:a:1", "BUBBLEID:a:1"):
+            self._insert_key(kv_db, key)
+
+        with db.CursorDB(kv_db) as cdb:
+            self.assertEqual(cdb.list_keys("abc:"), ["abc:1"])
+            self.assertTrue(cdb.has_key_prefix("abc:"))
+            self.assertNotIn("abc", cdb.list_keys("abc:"))
+            self.assertNotIn("abc;", cdb.list_keys("abc:"))
+            self.assertEqual(cdb.list_keys("bubbleId:a:"), ["bubbleId:a:1"])
+            self.assertNotIn("BUBBLEID:a:1", cdb.list_keys("bubbleId:a:"))
+            self.assertTrue(cdb.has_key_prefix("bubbleId:a:"))
+            self.assertEqual(cdb.list_keys("BUBBLEID:a:"), ["BUBBLEID:a:1"])
+            self.assertFalse(cdb.has_key_prefix("bubbleid:a:"))
+
+    def test_surrogate_gap_bounds_bind_cleanly(self):
+        kv_db = self.root / "surrogate.vscdb"
+        conn = self._open_kv_db(kv_db)
+        conn.commit()
+        conn.close()
+        match_a = "x\ud7ff-keep"
+        match_b = "x\ud7ff\U0010ffff-keep"
+        self._insert_key(kv_db, match_a)
+        self._insert_key(kv_db, match_b)
+        self._insert_key(kv_db, "x\ue000-skip")
+
+        with db.CursorDB(kv_db) as cdb:
+            self.assertEqual(cdb.list_keys("x\ud7ff"), [match_a, match_b])
+            self.assertTrue(cdb.has_key_prefix("x\ud7ff"))
+            self.assertEqual(cdb.list_keys("x\ud7ff\U0010ffff"), [match_b])
+            self.assertTrue(cdb.has_key_prefix("x\ud7ff\U0010ffff"))
+
+    def test_trailing_max_unicode_prefix(self):
+        kv_db = self.root / "trailing-max.vscdb"
+        conn = self._open_kv_db(kv_db)
+        conn.commit()
+        conn.close()
+        self._insert_key(kv_db, "a\U0010ffff")
+        self._insert_key(kv_db, "a\U0010ffffz")
+        self._insert_key(kv_db, "b")
+
+        with db.CursorDB(kv_db) as cdb:
+            self.assertEqual(cdb.list_keys("a\U0010ffff"), ["a\U0010ffff", "a\U0010ffffz"])
+            self.assertTrue(cdb.has_key_prefix("a\U0010ffff"))
+            self.assertNotIn("b", cdb.list_keys("a\U0010ffff"))
+
+    def test_all_max_unicode_prefix_excludes_blobs(self):
+        kv_db = self.root / "all-max.vscdb"
+        conn = self._open_kv_db(kv_db)
+        conn.commit()
+        conn.close()
+        text_keys = [
+            "\U0010ffff",
+            "\U0010ffff-tail",
+            "\U0010ffff\U0010ffff",
+            "\U0010ffff\U0010ffff-tail",
+        ]
+        for key in text_keys:
+            self._insert_key(kv_db, key)
+        self._insert_key(kv_db, "ascii-skip")
+        blob_keys = [b"", b"\x00", b"\xff"]
+        for blob in blob_keys:
+            self._insert_key(kv_db, blob)
+
+        with db.CursorDB(kv_db) as cdb:
+            listed = cdb.list_keys("\U0010ffff")
+            self.assertEqual(
+                listed,
+                [
+                    "\U0010ffff",
+                    "\U0010ffff-tail",
+                    "\U0010ffff\U0010ffff",
+                    "\U0010ffff\U0010ffff-tail",
+                ],
+            )
+            self.assertTrue(all(isinstance(key, str) for key in listed))
+            self.assertTrue(cdb.has_key_prefix("\U0010ffff"))
+            self.assertEqual(
+                cdb.list_keys("\U0010ffff\U0010ffff"),
+                ["\U0010ffff\U0010ffff", "\U0010ffff\U0010ffff-tail"],
+            )
+            deleted = cdb.delete_keys_by_prefix("\U0010ffff\U0010ffff")
+            self.assertEqual(deleted, 2)
+
+        remaining = self._remaining_keys(kv_db)
+        self.assertIn("\U0010ffff", remaining)
+        self.assertIn("\U0010ffff-tail", remaining)
+        self.assertIn("ascii-skip", remaining)
+        self.assertNotIn("\U0010ffff\U0010ffff", remaining)
+        for blob in blob_keys:
+            self.assertIn(blob, remaining)
+
+        with db.CursorDB(kv_db) as cdb:
+            deleted_all = cdb.delete_keys_by_prefix("\U0010ffff")
+            self.assertEqual(deleted_all, 2)
+            self.assertEqual(cdb.list_keys("\U0010ffff"), [])
+            self.assertFalse(cdb.has_key_prefix("\U0010ffff"))
+        remaining_after = self._remaining_keys(kv_db)
+        self.assertNotIn("\U0010ffff", remaining_after)
+        self.assertIn("ascii-skip", remaining_after)
+        for blob in blob_keys:
+            self.assertIn(blob, remaining_after)
+
+    def test_literal_metacharacters_match_exactly(self):
+        kv_db = self.root / "meta.vscdb"
+        conn = self._open_kv_db(kv_db)
+        conn.commit()
+        conn.close()
+        prefixes = ["%", "_", "\\", "*", "?", "[", "]"]
+        for prefix in prefixes:
+            keep = f"lit:{prefix}:keep"
+            other = f"lit:X:other-{ord(prefix[0])}"
+            self._insert_key(kv_db, keep)
+            self._insert_key(kv_db, other)
+            with db.CursorDB(kv_db) as cdb:
+                self.assertEqual(cdb.list_keys(f"lit:{prefix}:"), [keep])
+                self.assertTrue(cdb.has_key_prefix(f"lit:{prefix}:"))
+                self.assertEqual(cdb.delete_keys_by_prefix(f"lit:{prefix}:"), 1)
+            remaining = self._remaining_keys(kv_db)
+            self.assertNotIn(keep, remaining)
+            self.assertIn(other, remaining)
+
+    def test_empty_prefix_and_ascending_order(self):
+        empty_db = self.root / "empty-prefix.vscdb"
+        conn = self._open_kv_db(empty_db)
+        conn.commit()
+        conn.close()
+
+        with db.CursorDB(empty_db) as cdb:
+            self.assertEqual(cdb.list_keys(""), [])
+            self.assertEqual(cdb.list_keys("", table="ItemTable"), [])
+            self.assertFalse(cdb.has_key_prefix(""))
+            self.assertFalse(cdb.has_key_prefix("", table="ItemTable"))
+
+        filled_db = self.root / "filled-prefix.vscdb"
+        conn = self._open_kv_db(filled_db)
+        conn.commit()
+        conn.close()
+        for table in self.TABLES:
+            self._insert_key(filled_db, "zeta", table=table)
+            self._insert_key(filled_db, "alpha", table=table)
+            self._insert_key(filled_db, "mu", table=table)
+
+        with db.CursorDB(filled_db) as cdb:
+            for table in self.TABLES:
+                self.assertEqual(
+                    cdb.list_keys("", table=table),
+                    ["alpha", "mu", "zeta"],
+                )
+                self.assertEqual(
+                    cdb.list_keys("a", table=table),
+                    ["alpha"],
+                )
+                self.assertTrue(cdb.has_key_prefix("", table=table))
+                self.assertTrue(cdb.has_key_prefix("a", table=table))
+                self.assertFalse(cdb.has_key_prefix("zzz", table=table))
+
+    def test_has_key_prefix_missing_table_keeps_direct_read(self):
+        legacy = self.root / "no-kv.vscdb"
+        conn = sqlite3.connect(str(legacy))
+        conn.execute("CREATE TABLE ItemTable (key TEXT UNIQUE, value BLOB)")
+        conn.commit()
+        conn.close()
+        tmp_before = list_cursaves_tmp_dirs()
+        with db.CursorDB(legacy, direct_read_only=True) as cdb:
+            self.assertFalse(cdb.has_key_prefix("bubbleId:x:"))
+            self.assertTrue(cdb.is_direct_read)
+            self.assertIsNone(cdb._tmp_path)
+        self.assertEqual(list_cursaves_tmp_dirs() - tmp_before, set())
+
+    def test_has_key_prefix_falls_back_on_lock(self):
+        chat_id = "aaaaaaaa-1111-1111-1111-111111111111"
+        put_kv(self.global_db, f"bubbleId:{chat_id}:b1", {"bubbleId": "b1"})
+        tmp_before = list_cursaves_tmp_dirs()
+        with db.CursorDB(self.global_db, direct_read_only=True) as cdb:
+            self.assertTrue(cdb.has_key_prefix(f"bubbleId:{chat_id}:"))
+            self.assertTrue(cdb.is_direct_read)
+
+            class LockedConn:
+                def __init__(self, conn):
+                    self._conn = conn
+
+                def execute(self, *args, **kwargs):
+                    raise sqlite3.OperationalError("database is locked")
+
+                def close(self):
+                    self._conn.close()
+
+            cdb._conn = LockedConn(cdb._conn)
+            self.assertTrue(cdb.has_key_prefix(f"bubbleId:{chat_id}:"))
+            self.assertFalse(cdb.has_key_prefix("missing-prefix:"))
+            self.assertFalse(cdb.is_direct_read)
+            self.assertIsNotNone(cdb._tmp_path)
+        self.assertEqual(list_cursaves_tmp_dirs() - tmp_before, set())
+
+    def test_sibling_prefix_helpers(self):
+        kv_db = self.root / "siblings.vscdb"
+        conn = self._open_kv_db(kv_db)
+        conn.executescript(COMPOSER_HEADERS_DDL)
+        conn.commit()
+        conn.close()
+
+        cid_keep = "aaaaaaaa-1111-1111-1111-111111111111"
+        cid_wild = "bbbbbbbb-2222-2222-2222-222222222222"
+        put_kv(kv_db, f"foo_bar:{cid_keep}:one", {"n": 1})
+        put_kv(kv_db, f"foo_bar:{cid_keep}:two", {"n": 2})
+        put_kv(kv_db, f"fooXbar:{cid_wild}:one", {"n": 3})
+        put_kv(
+            kv_db,
+            f"composerConvHeaders:{cid_keep}:000002",
+            [{"bubbleId": "c2"}],
+        )
+        put_kv(
+            kv_db,
+            f"composerConvHeaders:{cid_keep}:000000",
+            [{"bubbleId": "c0"}],
+        )
+        put_kv(
+            kv_db,
+            f"composerConvHeaders:{cid_keep}:000001",
+            [{"bubbleId": "c1a"}, {"bubbleId": "c1b"}],
+        )
+        put_kv(kv_db, "keep-me", {"ok": True})
+
+        with db.CursorDB(kv_db) as cdb:
+            counts = cdb.count_keys_by_chat_prefix("foo_bar")
+            self.assertEqual(counts, {cid_keep: 2})
+            self.assertNotIn(cid_wild, counts)
+
+            chunks = cdb.get_conv_header_chunks(cid_keep)
+            self.assertEqual(list(chunks.keys()), ["000000", "000001", "000002"])
+            self.assertEqual(
+                [h["bubbleId"] for h in chunks["000001"]],
+                ["c1a", "c1b"],
+            )
+            self.assertEqual(cdb.get_all_conv_header_counts(), {cid_keep: 4})
+
+            deleted = cdb.delete_keys_by_prefix(f"foo_bar:{cid_keep}:")
+            self.assertEqual(deleted, 2)
+            cdb.release_read_conn()
+            self.assertEqual(cdb.list_keys(f"foo_bar:{cid_keep}:"), [])
+            self.assertEqual(
+                cdb.list_keys(f"fooXbar:{cid_wild}:"),
+                [f"fooXbar:{cid_wild}:one"],
+            )
+
+            deleted_all = cdb.delete_keys_by_prefix("")
+            self.assertGreaterEqual(deleted_all, 1)
+            cdb.release_read_conn()
+            self.assertEqual(cdb.list_keys(""), [])
+            self.assertFalse(cdb.has_key_prefix(""))
+
+    def test_fast_skip_uses_has_key_prefix(self):
+        chat_id = "44444444-4444-4444-4444-444444444444"
+        ws_id = "wsprefix000000000000000000000001"
+        ws_dir = self._seed_chat(chat_id, ws_id, self.project_path)
+        helper = TestPullFastSkipAndLedger()
+        snap, meta = helper._remote_snapshot(
+            chat_id,
+            self.project_path,
+            meta_ts=1_700_000_000_000,
+            source_machine=self.machine_id,
+        )
+        snap_path = self._write_snapshot_files(
+            meta["projectIdentifier"], chat_id, snap, meta
+        )
+        self.assertGreater(meta["messageCount"], 0)
+
+        with db.CursorDB(self.global_db) as read_cdb:
+            with patch.object(
+                read_cdb, "has_key_prefix", wraps=read_cdb.has_key_prefix
+            ) as has_mock, patch.object(
+                read_cdb, "list_keys", wraps=read_cdb.list_keys
+            ) as list_mock:
+                skipped = importer._can_fast_skip_snapshot(
+                    snap_path,
+                    ws_dir,
+                    read_cdb,
+                    ws_reg_state=(
+                        {"selectedComposerIds": [chat_id]},
+                        {chat_id},
+                    ),
+                )
+                self.assertTrue(skipped)
+                has_mock.assert_called_with(f"bubbleId:{chat_id}:")
+                list_mock.assert_not_called()
+
+            read_cdb.delete_keys_by_prefix(f"bubbleId:{chat_id}:")
+            read_cdb.release_read_conn()
+            with patch.object(
+                read_cdb, "has_key_prefix", wraps=read_cdb.has_key_prefix
+            ) as has_mock, patch.object(
+                read_cdb, "list_keys", wraps=read_cdb.list_keys
+            ) as list_mock:
+                skipped_without_bubbles = importer._can_fast_skip_snapshot(
+                    snap_path,
+                    ws_dir,
+                    read_cdb,
+                    ws_reg_state=(
+                        {"selectedComposerIds": [chat_id]},
+                        {chat_id},
+                    ),
+                )
+                self.assertFalse(skipped_without_bubbles)
+                has_mock.assert_called_with(f"bubbleId:{chat_id}:")
+                list_mock.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
