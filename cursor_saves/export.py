@@ -7,9 +7,9 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
-from . import db, paths
+from . import cas, daemon, db, paths
 
 
 def _coerce_timestamp_ms(value: Any) -> int:
@@ -388,91 +388,79 @@ def _trim_message_contexts(contexts: dict[str, Any], max_size_bytes: int) -> dic
     return trimmed
 
 
-def _extract_agent_blob_ids(conv_data: dict) -> set[str]:
-    """Extract agentKv blob IDs referenced by a conversation.
+def get_effective_last_updated_at(
+    composer_id: str,
+    conv_data: Optional[dict] = None,
+    conv_header: Optional[dict] = None,
+) -> int:
+    """Return the max coerced timestamp across composerData, headers, and daemon."""
+    data = conv_data if isinstance(conv_data, dict) else {}
+    header = conv_header if isinstance(conv_header, dict) else {}
+    return max(
+        _coerce_timestamp_ms(data.get("lastUpdatedAt")),
+        _coerce_timestamp_ms(data.get("conversationCheckpointLastUpdatedAt")),
+        _coerce_timestamp_ms(header.get("lastUpdatedAt")),
+        _coerce_timestamp_ms(header.get("conversationCheckpointLastUpdatedAt")),
+        daemon.get_daemon_session_updated_at_ms(composer_id),
+    )
 
-    The composerData.conversationState field is a base64-encoded protobuf
-    prefixed with '~'. It contains 32-byte blob IDs at multiple protobuf
-    field numbers (1, 3, 8, 13, etc.) with wire type 2 (length-delimited).
-    These reference agentKv:blob:{hex} entries in cursorDiskKV.
 
-    Uses proper protobuf wire format parsing (varint tags + length
-    prefixes) rather than naive byte scanning to avoid phantom matches.
-    """
-    import base64
+def _agent_blob_lookup(
+    cdb: Optional["db.CursorDB"],
+    composer_id: Optional[str] = None,
+) -> Callable[[str], Optional[bytes]]:
+    session_blobs: Optional[dict[str, bytes]] = None
 
-    cs = conv_data.get("conversationState", "")
-    if not cs or not isinstance(cs, str) or not cs.startswith("~") or len(cs) < 10:
-        return set()
+    def _get_blob(blob_id: str) -> Optional[bytes]:
+        nonlocal session_blobs
+        if cdb is not None:
+            val = cdb.get_item_binary(f"agentKv:blob:{blob_id}", table="cursorDiskKV")
+            if val is not None:
+                return val
+        if composer_id:
+            if session_blobs is None:
+                session_blobs = daemon.read_session_blobs(composer_id)
+            return session_blobs.get(blob_id)
+        return None
 
-    try:
-        raw = base64.b64decode(cs[1:])
-    except Exception:
-        return set()
+    return _get_blob
 
-    def _read_varint(data: bytes, offset: int) -> tuple[int, int]:
-        result = 0
-        shift = 0
-        while offset < len(data):
-            b = data[offset]
-            result |= (b & 0x7F) << shift
-            offset += 1
-            if (b & 0x80) == 0:
-                return result, offset
-            shift += 7
-        return result, offset
 
-    blob_ids: set[str] = set()
-    i = 0
-    end = len(raw)
-    while i < end:
-        tag, next_i = _read_varint(raw, i)
-        wire_type = tag & 0x07
-
-        if wire_type == 2 and next_i < end:
-            length, data_start = _read_varint(raw, next_i)
-            if length == 32 and data_start + 32 <= end:
-                blob_ids.add(raw[data_start : data_start + 32].hex())
-                i = data_start + 32
-            elif length > 0 and data_start + length <= end:
-                i = data_start + length
-            else:
-                i = next_i
-        elif wire_type == 0:
-            _, i = _read_varint(raw, next_i)
-        elif wire_type == 5:
-            i = next_i + 4
-        elif wire_type == 1:
-            i = next_i + 8
-        else:
-            i = next_i if next_i > i else i + 1
-
-    return blob_ids
+def _extract_agent_blob_ids(
+    conv_data: dict,
+    cdb: Optional["db.CursorDB"] = None,
+    composer_id: Optional[str] = None,
+) -> set[str]:
+    """Extract recursive agentKv blob IDs referenced by a conversation."""
+    if cdb is None:
+        return cas.extract_recursive_blob_candidates(conv_data)
+    blobs = cas.extract_recursive_agent_blobs(
+        conv_data, _agent_blob_lookup(cdb, composer_id)
+    )
+    return set(blobs.keys())
 
 
 def _extract_agent_blobs(
     conv_data: dict,
     cdb: "db.CursorDB",
+    composer_id: Optional[str] = None,
 ) -> dict[str, str]:
-    """Fetch agentKv blob entries referenced by a conversation.
+    """Fetch the recursive agentKv blob closure for a conversation.
 
     Returns a dict mapping hex blob IDs to their base64-encoded values.
     Values are stored as binary in the DB; we base64-encode them for JSON
-    serialization in the snapshot.
+    serialization in the snapshot. Missing vscdb blobs fall back to a
+    read-only session.sqlite lookup when composer_id is provided.
     """
     import base64
 
-    blob_ids = _extract_agent_blob_ids(conv_data)
-    if not blob_ids:
-        return {}
-
-    blobs: dict[str, str] = {}
-    for bid in blob_ids:
-        key = f"agentKv:blob:{bid}"
-        val = cdb.get_item_binary(key, table="cursorDiskKV")
-        if val is not None:
-            blobs[bid] = base64.b64encode(val).decode("ascii")
-    return blobs
+    blobs = cas.extract_recursive_agent_blobs(
+        conv_data, _agent_blob_lookup(cdb, composer_id)
+    )
+    return {
+        bid: base64.b64encode(val).decode("ascii")
+        for bid, val in blobs.items()
+    }
 
 
 def export_conversation(
@@ -537,7 +525,7 @@ def export_conversation(
         # The conversationState field in composerData is a protobuf containing
         # references to agentKv:blob:{hex} entries. Without these, Cursor's
         # agent loop fails with "Blob not found" when continuing the chat.
-        agent_blobs = _extract_agent_blobs(conv_data, _cdb)
+        agent_blobs = _extract_agent_blobs(conv_data, _cdb, composer_id=composer_id)
 
         conv_headers = _cdb.get_conv_header_chunks(composer_id)
 
@@ -655,6 +643,7 @@ def save_snapshot(
         _coerce_timestamp_ms(cd.get("lastUpdatedAt")),
         _coerce_timestamp_ms(cd.get("conversationCheckpointLastUpdatedAt")),
         _coerce_timestamp_ms(header_last_updated_at),
+        daemon.get_daemon_session_updated_at_ms(composer_id),
     )
     meta = {
         "composerId": composer_id,
@@ -668,6 +657,8 @@ def save_snapshot(
         "version": snapshot.get("version"),
         "shardCount": num_shards if num_shards else None,
         "lastUpdatedAt": last_updated if last_updated > 0 else None,
+        "blobClosureVersion": 2,
+        "agentBlobCount": len(snapshot.get("agentBlobs") or {}),
     }
     meta_file = project_dir / f"{composer_id}.meta.json"
     meta_file.write_text(json.dumps(meta, indent=2))
@@ -722,9 +713,8 @@ def checkpoint_project(
             # Export the conversation
             snapshot = export_conversation(project_path, composer_id, _cdb=cdb, source_host=source_host)
             if snapshot:
-                header_ts = max(
-                    _coerce_timestamp_ms(c.get("lastUpdatedAt")),
-                    _coerce_timestamp_ms(c.get("conversationCheckpointLastUpdatedAt")),
+                header_ts = get_effective_last_updated_at(
+                    composer_id, conv_data=snapshot.get("composerData"), conv_header=c
                 )
                 path = save_snapshot(
                     snapshot, snapshots_dir, header_last_updated_at=header_ts or None
