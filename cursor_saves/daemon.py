@@ -45,11 +45,19 @@ def _connect_ro(db_path: Path) -> Optional[sqlite3.Connection]:
     path = Path(db_path)
     if not path.exists():
         return None
+    conn: Optional[sqlite3.Connection] = None
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(
+            f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0
+        )
         conn.execute("PRAGMA query_only = ON")
         return conn
     except sqlite3.Error:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
         return None
 
 
@@ -171,16 +179,19 @@ def get_session_blob(
         conn.close()
 
 
-def read_session_blobs(
+def _read_session_blobs_strict(
     composer_id: str, session_dir: Optional[Path] = None
-) -> dict[str, bytes]:
-    """Read all agentKv:blob:* rows from session.sqlite."""
+) -> Optional[dict[str, bytes]]:
+    """Read session blobs, returning None when session.sqlite is unreadable."""
     resolved = _session_dir_for(composer_id, session_dir)
     if resolved is None:
         return {}
-    conn = _connect_ro(resolved / "session.sqlite")
-    if conn is None:
+    db_path = resolved / "session.sqlite"
+    if not db_path.exists():
         return {}
+    conn = _connect_ro(db_path)
+    if conn is None:
+        return None
     blobs: dict[str, bytes] = {}
     try:
         rows = conn.execute(
@@ -199,9 +210,17 @@ def read_session_blobs(
                 blobs[blob_id] = value.encode("utf-8")
         return blobs
     except sqlite3.Error:
-        return {}
+        return None
     finally:
         conn.close()
+
+
+def read_session_blobs(
+    composer_id: str, session_dir: Optional[Path] = None
+) -> dict[str, bytes]:
+    """Read all agentKv:blob:* rows from session.sqlite."""
+    blobs = _read_session_blobs_strict(composer_id, session_dir=session_dir)
+    return {} if blobs is None else blobs
 
 
 def session_has_local_only_turns(
@@ -211,7 +230,9 @@ def session_has_local_only_turns(
 ) -> bool:
     """Return True if session.sqlite holds user turns absent from vscdb bubbles."""
     bubbles = vscdb_bubbles if isinstance(vscdb_bubbles, dict) else {}
-    session_blobs = read_session_blobs(composer_id, session_dir=session_dir)
+    session_blobs = _read_session_blobs_strict(composer_id, session_dir=session_dir)
+    if session_blobs is None:
+        return True
     user_messages = cas.extract_user_messages_from_blobs(session_blobs)
     user_texts = []
     for bubble in bubbles.values():
@@ -246,8 +267,9 @@ def list_daemon_sessions(
         except OSError:
             continue
         for entry in entries:
-            if entry.is_dir():
-                found.append((Path(root), entry.name, entry))
+            safe_dir = paths.resolve_safe_daemon_session_dir(Path(root), entry.name)
+            if safe_dir is not None:
+                found.append((Path(root), entry.name, safe_dir))
     return found
 
 
@@ -333,9 +355,11 @@ def _read_daemon_pids(daemon_root: Path) -> set[int]:
         if text:
             token = text.split()[0]
             try:
-                pids.add(int(token))
+                pid = int(token)
             except ValueError:
-                pass
+                pid = 0
+            if pid > 1:
+                pids.add(pid)
     json_path = paths.get_daemon_json_path(daemon_root)
     if json_path.exists():
         try:
@@ -344,9 +368,11 @@ def _read_daemon_pids(daemon_root: Path) -> set[int]:
             data = None
         if isinstance(data, dict) and "pid" in data:
             try:
-                pids.add(int(data["pid"]))
+                pid = int(data["pid"])
             except (TypeError, ValueError):
-                pass
+                pid = 0
+            if pid > 1:
+                pids.add(pid)
     return pids
 
 
@@ -385,24 +411,46 @@ def _linux_comm(pid: int) -> Optional[str]:
         return None
 
 
-def _is_pid_agent_daemon(pid: int) -> bool:
+def _get_process_argv(pid: int) -> Optional[list[str]]:
+    proc_cmdline = Path(f"/proc/{pid}/cmdline")
+    if proc_cmdline.exists():
+        try:
+            raw = proc_cmdline.read_bytes()
+        except OSError:
+            raw = b""
+        if raw:
+            parts = [p.decode("utf-8", errors="replace") for p in raw.split(b"\x00") if p]
+            if parts:
+                return parts
     cmdline = _get_process_cmdline(pid)
+    if not cmdline:
+        return None
+    return cmdline.split()
+
+
+def _is_pid_agent_daemon(pid: int) -> bool:
     comm = _linux_comm(pid) if platform.system() == "Linux" else None
-    haystacks = [h for h in (cmdline, comm) if h]
-    if not haystacks:
+    if comm == "grok-agents":
+        return True
+    argv = _get_process_argv(pid)
+    if not argv:
         return False
-    for text in haystacks:
-        lowered = text.lower()
-        if "grok-agents" in lowered or "agent-host-daemon" in lowered:
-            return True
-        if "/resources/helpers/node" in text and (
-            "agent-host-daemon" in lowered
-            or "grok-agents" in lowered
-            or "daemon.json" in lowered
-            or "molten-daemon" in lowered
-        ):
-            return True
-    return False
+    argv0 = argv[0]
+    args = argv[1:]
+    if os.path.basename(argv0).lower() == "grok-agents":
+        return True
+    is_helper_node = argv0.endswith("/resources/helpers/node") or (
+        os.path.basename(argv0).lower() == "node"
+    )
+    if not is_helper_node:
+        return False
+    markers = (
+        "daemon.cjs",
+        "agent-harness.cjs",
+        "agent-host-daemon/dist/",
+        "agent-host-daemon/versions/",
+    )
+    return any(any(marker in arg for marker in markers) for arg in args)
 
 
 def is_agent_daemon_running(daemon_root: Path) -> bool:
@@ -426,10 +474,16 @@ def _pid_alive(pid: int) -> bool:
 
 def stop_agent_daemon(daemon_root: Path, timeout_s: float = 5.0) -> bool:
     """SIGTERM validated daemon PIDs and wait up to timeout_s. Never SIGKILL."""
-    pids = [pid for pid in _read_daemon_pids(daemon_root) if _is_pid_agent_daemon(pid)]
+    pids = [
+        pid
+        for pid in _read_daemon_pids(daemon_root)
+        if pid > 1 and _is_pid_agent_daemon(pid)
+    ]
     if not pids:
         return True
     for pid in pids:
+        if pid <= 1:
+            continue
         try:
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -487,8 +541,11 @@ def _matching_cids_for_root(
     conn = _connect_ro(data_db)
     try:
         for cid in composer_ids:
-            session_dir = daemon_root / "sessions" / cid
-            has_session = session_dir.is_dir()
+            if not paths.is_valid_session_id(cid):
+                continue
+            has_session = (
+                paths.resolve_safe_daemon_session_dir(daemon_root, cid) is not None
+            )
             has_keys = False
             if conn is not None:
                 has_keys = bool(
@@ -517,6 +574,11 @@ def reconcile_daemon_sessions(
         if not cid or cid in seen:
             continue
         seen.add(cid)
+        if not paths.is_valid_session_id(cid):
+            result.errors.append(f"invalid session id: {cid}")
+            if cid not in result.failed_cids:
+                result.failed_cids.append(cid)
+            continue
         unique_ids.append(cid)
     roots = daemon_roots if daemon_roots is not None else paths.find_active_agent_daemon_roots()
     if not unique_ids or not roots:
@@ -592,10 +654,21 @@ def reconcile_daemon_sessions(
                 continue
 
         for cid in matched:
-            session_dir = root / "sessions" / cid
-            if session_dir.is_dir():
+            sessions_root = root / "sessions"
+            candidate = sessions_root / cid
+            if candidate.exists() or candidate.is_symlink():
+                safe_dir = paths.resolve_safe_daemon_session_dir(root, cid)
+                if (
+                    safe_dir is None
+                    or safe_dir.is_symlink()
+                    or safe_dir.resolve().parent != sessions_root.resolve()
+                ):
+                    result.errors.append(f"unsafe session path: {cid}")
+                    if cid not in result.failed_cids:
+                        result.failed_cids.append(cid)
+                    continue
                 try:
-                    shutil.rmtree(session_dir)
+                    shutil.rmtree(safe_dir)
                 except OSError as exc:
                     result.errors.append(f"{cid}: {exc}")
                     if cid not in result.failed_cids:
