@@ -62,6 +62,75 @@ def get_cursor_projects_dir() -> Path:
     return Path.home() / ".cursor" / "projects"
 
 
+def get_agent_daemon_roots() -> list[Path]:
+    """Return candidate agent-host-daemon roots for the current user."""
+    return [
+        Path.home() / ".grok" / "agent-host-daemon",
+        Path.home() / ".cursor" / "agent-host-daemon",
+    ]
+
+
+def find_active_agent_daemon_roots() -> list[Path]:
+    """Return daemon roots that currently exist as directories."""
+    return [root for root in get_agent_daemon_roots() if root.is_dir()]
+
+
+_SESSION_ID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def is_valid_session_id(composer_id: str) -> bool:
+    """Return True when composer_id is a canonical UUID session directory name."""
+    return isinstance(composer_id, str) and bool(_SESSION_ID_RE.fullmatch(composer_id))
+
+
+def resolve_safe_daemon_session_dir(
+    daemon_root: Path, composer_id: str
+) -> Optional[Path]:
+    """Return sessions/<uuid> only when it is a real directory inside sessions/."""
+    if not is_valid_session_id(composer_id):
+        return None
+    sessions_root = Path(daemon_root) / "sessions"
+    if not sessions_root.is_dir():
+        return None
+    candidate = sessions_root / composer_id
+    if candidate.is_symlink() or not candidate.is_dir():
+        return None
+    try:
+        if candidate.resolve().parent != sessions_root.resolve():
+            return None
+    except OSError:
+        return None
+    return candidate
+
+
+def find_daemon_session_dir(composer_id: str) -> Optional[Path]:
+    """Return the first existing sessions/<composer_id> directory, or None."""
+    if not is_valid_session_id(composer_id):
+        return None
+    for root in find_active_agent_daemon_roots():
+        session_dir = resolve_safe_daemon_session_dir(root, composer_id)
+        if session_dir is not None:
+            return session_dir
+    return None
+
+
+def get_daemon_data_db_path(daemon_root: Path) -> Path:
+    """Return the daemon data.sqlite path for a daemon root."""
+    return Path(daemon_root) / "data.sqlite"
+
+
+def get_daemon_pid_path(daemon_root: Path) -> Path:
+    """Return the molten-daemon.pid path for a daemon root."""
+    return Path(daemon_root) / "molten-daemon.pid"
+
+
+def get_daemon_json_path(daemon_root: Path) -> Path:
+    """Return the daemon.json path for a daemon root."""
+    return Path(daemon_root) / "daemon.json"
+
+
 def sanitize_project_path(project_path: str) -> str:
     """Convert a project path to Cursor's sanitized directory name format.
 

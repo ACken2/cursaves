@@ -10,6 +10,7 @@ from typing import Optional
 
 from . import __version__, db, export, paths
 from .backends import GitBackend, S3Backend, SyncBackend, get_backend, load_config, save_config
+from . import importer
 from .importer import (
     copy_between_workspaces,
     doctor_audit,
@@ -23,13 +24,18 @@ from .importer import (
     import_from_snapshot_dir,
     import_projects_batch,
     import_snapshot,
-    is_cursor_running,
     list_snapshot_projects,
     list_snapshot_files,
     read_snapshot_file,
     read_snapshot_meta,
+    repair_daemon_sessions,
     repair_missing_blobs,
 )
+
+
+def is_cursor_running() -> bool:
+    """Return whether the Cursor UI is running, via the importer helper."""
+    return importer.is_cursor_running()
 
 
 def _get_snapshot_id(path: Path) -> str:
@@ -439,6 +445,16 @@ def cmd_import(args):
         if not snapshot_path.exists():
             print(f"Error: File not found: {snapshot_path}", file=sys.stderr)
             sys.exit(1)
+        if not getattr(args, "force", False) and is_cursor_running():
+            print(
+                "WARNING: Cursor is running. Close Cursor FIRST (Cmd+Q / quit),\n"
+                "then import, then reopen Cursor. If you import while Cursor is\n"
+                "running, Cursor will overwrite the sidebar registration on exit\n"
+                "and the imported chats will disappear.\n"
+                "Use --force to import anyway (not recommended).\n",
+                file=sys.stderr,
+            )
+            return
         print(f"Importing {snapshot_path.name}...")
         if import_snapshot(snapshot_path, project_path):
             print("Done.")
@@ -922,6 +938,16 @@ def _pull_behind(sync_dir: Path) -> int:
 
     Returns the number of snapshots successfully imported.
     """
+    if is_cursor_running():
+        print(
+            "WARNING: Cursor is running. Close Cursor FIRST (Cmd+Q / quit),\n"
+            "then import, then reopen Cursor. If you import while Cursor is\n"
+            "running, Cursor will overwrite the sidebar registration on exit\n"
+            "and the imported chats will disappear.\n",
+            file=sys.stderr,
+        )
+        return 0
+
     projects = list_snapshot_projects()
     if not projects:
         return 0
@@ -1033,6 +1059,13 @@ def _pull_behind(sync_dir: Path) -> int:
 
 def cmd_repair(args):
     """Repair conversations with missing agent blobs by restoring from snapshots."""
+    if is_cursor_running():
+        print(
+            "WARNING: Cursor is running. Close Cursor before running "
+            "'cursaves repair', then reopen Cursor after the repair finishes."
+        )
+        return
+
     print("Scanning for missing blobs...")
     fixed, restored = repair_missing_blobs(verbose=True)
     if fixed > 0:
@@ -1042,6 +1075,26 @@ def cmd_repair(args):
         print("\nNo blobs could be restored from available snapshots.")
         print("To fix remaining conversations, re-push them from the original machine")
         print("using the latest cursaves (which exports agent blobs).")
+
+    daemon_res = repair_daemon_sessions(verbose=True)
+    evicted = daemon_res.get("evicted") or []
+    incomplete = daemon_res.get("incomplete") or []
+    local_only = daemon_res.get("local_only") or []
+    print(f"\nHealed {len(evicted)} anchors: 0 daemon session(s) for clean re-migration.")
+    if incomplete:
+        samples = ", ".join(cid[:12] for cid in incomplete[:5])
+        print(
+            f"{len(incomplete)} anchors: 0 session(s) are still incomplete "
+            f"(sample IDs: {samples})."
+        )
+        print(
+            "Run 'cursaves push' from the source machine that has the complete "
+            "blobs, then run 'cursaves pull' here."
+        )
+    if local_only:
+        print(
+            f"Skipped {len(local_only)} daemon session(s) that hold local-only turns."
+        )
 
 
 def cmd_sync(args):
@@ -1474,6 +1527,16 @@ def cmd_pull(args):
 
     # Step 2: Select what to import
     if args.select:
+        if not getattr(args, "force", False) and is_cursor_running():
+            print(
+                "WARNING: Cursor is running. Close Cursor FIRST (Cmd+Q / quit),\n"
+                "then import, then reopen Cursor. If you import while Cursor is\n"
+                "running, Cursor will overwrite the sidebar registration on exit\n"
+                "and the imported chats will disappear.\n"
+                "Use --force to import anyway (not recommended).\n",
+                file=sys.stderr,
+            )
+            return
         from .interactive import select_one, select_snapshots
 
         # Interactive: show available snapshot projects and let user pick
@@ -1525,6 +1588,7 @@ def cmd_pull(args):
 
             selected_files = [s["file"] for s in selected_snaps]
             print(f"\n  Importing {len(selected_files)} chat(s) from {project['name']}/...")
+            reconcile_cids: list[str] = []
 
             # Find target workspace
             target_workspaces = _select_target_workspaces(project["source_paths"])
@@ -1549,7 +1613,12 @@ def cmd_pull(args):
 
                 for sf in selected_files:
                     print(f"  Importing {sf.name}...")
-                    if import_snapshot(sf, target_path):
+                    if import_snapshot(
+                        sf,
+                        target_path,
+                        _reconcile_cids=reconcile_cids,
+                        _reconcile_daemon=False,
+                    ):
                         total_success += 1
                         print(f"    OK")
                     else:
@@ -1561,10 +1630,20 @@ def cmd_pull(args):
                     print(f"  Importing into: {display}")
                     for sf in selected_files:
                         print(f"    {sf.name}...")
-                        if import_snapshot(sf, ws["path"], target_workspace_dir=ws["workspace_dir"]):
+                        if import_snapshot(
+                            sf,
+                            ws["path"],
+                            target_workspace_dir=ws["workspace_dir"],
+                            _reconcile_cids=reconcile_cids,
+                            _reconcile_daemon=False,
+                        ):
                             total_success += 1
                         else:
                             total_failure += 1
+            if reconcile_cids:
+                from . import daemon as daemon_mod
+
+                daemon_mod.reconcile_daemon_sessions(reconcile_cids)
 
         if total_success == 0 and total_failure == 0:
             print("\nNo snapshots imported.")
@@ -1938,6 +2017,19 @@ def cmd_doctor(args):
         for ws in audit["workspaces"]:
             print(f"  {ws['chat_count']:>3} chats   {ws['label']}")
         print()
+
+    daemon_audit = audit.get("daemon") or {}
+    if daemon_audit.get("roots"):
+        print(
+            f"  ─── Agent Host Daemon ──────────────────────────────────────\n"
+            f"\n"
+            f"  Total sessions:                         {daemon_audit.get('total_sessions', 0)}\n"
+            f"  host-native:                            {daemon_audit.get('host_native', 0)}\n"
+            f"  migrated (anchors > 0):                 {daemon_audit.get('migrated_anchored', 0)}\n"
+            f"  anchors: 0 (healable):                  {daemon_audit.get('anchors_zero_healable', 0)}\n"
+            f"  anchors: 0 (incomplete — needs source re-push): {daemon_audit.get('anchors_zero_incomplete', 0)}\n"
+            f"  anchors: 0 (local-only turns):          {daemon_audit.get('anchors_zero_local_only', 0)}\n"
+        )
 
     orphaned = audit["orphaned"]
     if not orphaned:
