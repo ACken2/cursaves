@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from collections import deque
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -215,19 +216,19 @@ def extract_recursive_agent_blobs(
 
     result: dict[str, bytes] = {}
     cache: dict[str, Optional[bytes]] = {}
-    visited_nodes: set[bytes] = set()
+    visited_nodes: set[tuple[bytes, int]] = set()
+    work: deque[tuple[bytes, int]] = deque([(cs_bytes, 0)])
 
-    def _walk(buf: bytes, depth: int) -> None:
-        if depth > max_depth or len(result) >= max_blobs:
-            return
-        node_key = buf
+    while work:
+        buf, depth = work.popleft()
+        node_key = (buf, depth)
         if node_key in visited_nodes:
-            return
+            continue
         visited_nodes.add(node_key)
         try:
             fields = _parse_protobuf_fields(buf)
         except ValueError:
-            return
+            continue
         for _field_no, wire_type, value in fields:
             if wire_type != 2 or not isinstance(value, (bytes, bytearray)):
                 continue
@@ -235,15 +236,18 @@ def extract_recursive_agent_blobs(
             if len(payload) == 32:
                 blob_id = payload.hex()
                 blob = _cached_get_blob(get_blob, cache, blob_id)
-                if blob is not None and blob_id not in result:
-                    result[blob_id] = blob
-                    if len(result) >= max_blobs:
-                        return
-                    _walk(blob, depth + 1)
+                if blob is None or blob_id in result:
+                    continue
+                if len(result) >= max_blobs:
+                    return result
+                result[blob_id] = blob
+                work.append((blob, 0))
             elif payload:
-                _walk(payload, depth + 1)
+                next_depth = depth + 1
+                if next_depth > max_depth:
+                    continue
+                work.append((payload, next_depth))
 
-    _walk(cs_bytes, 0)
     return result
 
 
@@ -290,11 +294,15 @@ class BlobClosureStatus:
     lacks_prompt: bool
     lacks_turn_or_user: bool
     is_complete: bool
+    truncated: bool = False
 
 
 def check_blob_closure_complete(
     conv_data: dict,
     get_blob: Callable[[str], Optional[bytes]],
+    *,
+    max_depth: int = 32,
+    max_blobs: int = 20000,
 ) -> BlobClosureStatus:
     """Verify typed ConversationStateStructure blob-closure completeness."""
     cs_bytes = decode_conversation_state(conv_data)
@@ -308,6 +316,7 @@ def check_blob_closure_complete(
             lacks_prompt=False,
             lacks_turn_or_user=False,
             is_complete=False,
+            truncated=False,
         )
 
     cache: dict[str, Optional[bytes]] = {}
@@ -316,141 +325,154 @@ def check_blob_closure_complete(
     missing: set[str] = set()
     lacks_prompt = False
     lacks_turn_or_user = False
-    visited: set[tuple[str, bytes]] = set()
+    truncated = False
+    visited: set[tuple[str, bytes, int]] = set()
+    work: deque[tuple[str, bytes, str, int]] = deque(
+        [("typed", cs_bytes, "ConversationStateStructure", 0)]
+    )
 
-    def _mark_ref(blob_id: str, blob: Optional[bytes]) -> None:
+    def _mark_ref(blob_id: str, blob: Optional[bytes]) -> bool:
+        nonlocal truncated
+        if blob_id not in reachable and len(reachable) >= max_blobs:
+            truncated = True
+            return False
         reachable.add(blob_id)
         if blob is None:
             missing.add(blob_id)
         else:
             present.add(blob_id)
+        return True
 
-    def _follow_blob(blob_id: str, type_name: str, depth: int) -> Optional[bytes]:
+    def _enqueue_inline(kind: str, buf: bytes, type_name: str, depth: int) -> None:
+        nonlocal truncated
+        next_depth = depth + 1
+        if next_depth > max_depth:
+            truncated = True
+            return
+        work.append((kind, buf, type_name, next_depth))
+
+    def _follow_blob(blob_id: str, type_name: str) -> Optional[bytes]:
         blob = _cached_get_blob(get_blob, cache, blob_id)
-        _mark_ref(blob_id, blob)
+        if not _mark_ref(blob_id, blob):
+            return blob
         if blob is not None:
-            _walk_typed(blob, type_name, depth + 1)
+            work.append(("typed", blob, type_name, 0))
         return blob
 
-    def _walk_conversation_step(buf: bytes, depth: int) -> None:
-        if depth > 32:
-            return
-        key = ("ConversationStep", buf)
+    while work:
+        kind, buf, type_name, depth = work.popleft()
+        if kind == "typed" and type_name == "ConversationStep":
+            kind = "step"
+        key = (kind if kind != "typed" else type_name, buf, depth)
         if key in visited:
-            return
+            continue
         visited.add(key)
-        try:
-            fields = _parse_protobuf_fields(buf)
-        except ValueError:
-            return
-        for field_no, wire_type, value in fields:
-            if wire_type != 2 or not isinstance(value, (bytes, bytearray)):
+
+        if kind == "step":
+            try:
+                fields = _parse_protobuf_fields(buf)
+            except ValueError:
                 continue
-            payload = bytes(value)
-            if not payload:
-                continue
-            if field_no == 2:
-                # tool_call: inline ToolCall. TruncatedToolCall is ToolCall field 34.
-                try:
-                    tool_fields = _parse_protobuf_fields(payload)
-                except ValueError:
-                    _walk_unknown_message(payload, depth + 1)
+            for field_no, wire_type, value in fields:
+                if wire_type != 2 or not isinstance(value, (bytes, bytearray)):
                     continue
-                for tc_field_no, tc_wire_type, tc_value in tool_fields:
-                    if tc_wire_type != 2 or not isinstance(tc_value, (bytes, bytearray)):
+                payload = bytes(value)
+                if not payload:
+                    continue
+                if field_no == 2:
+                    try:
+                        tool_fields = _parse_protobuf_fields(payload)
+                    except ValueError:
+                        _enqueue_inline("unknown", payload, "", depth)
                         continue
-                    tc_payload = bytes(tc_value)
-                    if not tc_payload:
+                    next_depth = depth + 1
+                    if next_depth > max_depth:
+                        truncated = True
                         continue
-                    if tc_field_no == 34:
-                        _walk_typed(tc_payload, "TruncatedToolCall", depth + 1)
-                    else:
-                        _walk_unknown_message(tc_payload, depth + 1)
+                    for tc_field_no, tc_wire_type, tc_value in tool_fields:
+                        if tc_wire_type != 2 or not isinstance(tc_value, (bytes, bytearray)):
+                            continue
+                        tc_payload = bytes(tc_value)
+                        if not tc_payload:
+                            continue
+                        if tc_field_no == 34:
+                            work.append(("typed", tc_payload, "TruncatedToolCall", next_depth))
+                        else:
+                            work.append(("unknown", tc_payload, "", next_depth))
+                    continue
+                _enqueue_inline("unknown", payload, "", depth)
+            continue
+
+        if kind == "unknown":
+            try:
+                fields = _parse_protobuf_fields(buf)
+            except ValueError:
                 continue
-            _walk_unknown_message(payload, depth + 1)
+            for _field_no, wire_type, value in fields:
+                if wire_type != 2 or not isinstance(value, (bytes, bytearray)):
+                    continue
+                payload = bytes(value)
+                if len(payload) == 32:
+                    blob_id = payload.hex()
+                    blob = _cached_get_blob(get_blob, cache, blob_id)
+                    if blob is None:
+                        continue
+                    if not _mark_ref(blob_id, blob):
+                        continue
+                    work.append(("unknown", blob, "", 0))
+                elif payload:
+                    _enqueue_inline("unknown", payload, "", depth)
+            continue
 
-    def _walk_unknown_message(buf: bytes, depth: int) -> None:
-        if depth > 32:
-            return
-        try:
-            fields = _parse_protobuf_fields(buf)
-        except ValueError:
-            return
-        for _field_no, wire_type, value in fields:
-            if wire_type != 2 or not isinstance(value, (bytes, bytearray)):
-                continue
-            payload = bytes(value)
-            if len(payload) == 32:
-                blob_id = payload.hex()
-                blob = _cached_get_blob(get_blob, cache, blob_id)
-                if blob is not None:
-                    reachable.add(blob_id)
-                    present.add(blob_id)
-                    _walk_unknown_message(blob, depth + 1)
-            elif payload:
-                _walk_unknown_message(payload, depth + 1)
-
-    def _handle_typed_value(payload: bytes, type_name: str, depth: int, field_no: int, parent: str) -> None:
-        nonlocal lacks_prompt, lacks_turn_or_user
-        if len(payload) == 32 and (
-            type_name in _LEAF_TYPES
-            or type_name in _BLOB_LEAF_TYPES
-            or type_name in _MESSAGE_TYPES
-        ):
-            blob_id = payload.hex()
-            if type_name in _LEAF_TYPES or type_name in _BLOB_LEAF_TYPES:
-                blob = _cached_get_blob(get_blob, cache, blob_id)
-                _mark_ref(blob_id, blob)
-                if blob is None and parent == "ConversationStateStructure" and field_no == 1:
-                    lacks_prompt = True
-                return
-            blob = _follow_blob(blob_id, type_name, depth)
-            if blob is None:
-                if parent == "ConversationStateStructure" and field_no == 1:
-                    lacks_prompt = True
-                if parent == "ConversationStateStructure" and field_no == 8:
-                    lacks_turn_or_user = True
-                if parent == "AgentConversationTurnStructure" and field_no == 1:
-                    lacks_turn_or_user = True
-            return
-        if type_name == "ConversationStep":
-            _walk_conversation_step(payload, depth + 1)
-            return
-        if type_name in _MESSAGE_TYPES:
-            _walk_typed(payload, type_name, depth + 1)
-            return
-        if type_name in _LEAF_TYPES or type_name in _BLOB_LEAF_TYPES:
-            return
-        _walk_unknown_message(payload, depth + 1)
-
-    def _walk_typed(buf: bytes, type_name: str, depth: int) -> None:
-        if depth > 32:
-            return
-        if type_name == "ConversationStep":
-            _walk_conversation_step(buf, depth)
-            return
-        key = (type_name, buf)
-        if key in visited:
-            return
-        visited.add(key)
         schema = BLOB_REFERENCE_METADATA_BY_MESSAGE_ID.get(type_name)
-        if schema is None:
-            _walk_unknown_message(buf, depth)
-            return
-        if not schema:
-            _walk_unknown_message(buf, depth)
-            return
+        if schema is None or not schema:
+            work.append(("unknown", buf, "", depth))
+            continue
         try:
             fields = _parse_protobuf_fields(buf)
         except ValueError:
-            return
+            continue
         for field_no, wire_type, value in fields:
             if wire_type != 2 or not isinstance(value, (bytes, bytearray)):
                 continue
             nested_type = schema.get(field_no)
             if nested_type is None:
                 continue
-            _handle_typed_value(bytes(value), nested_type, depth, field_no, type_name)
+            payload = bytes(value)
+            if len(payload) == 32 and (
+                nested_type in _LEAF_TYPES
+                or nested_type in _BLOB_LEAF_TYPES
+                or nested_type in _MESSAGE_TYPES
+            ):
+                blob_id = payload.hex()
+                if nested_type in _LEAF_TYPES or nested_type in _BLOB_LEAF_TYPES:
+                    blob = _cached_get_blob(get_blob, cache, blob_id)
+                    _mark_ref(blob_id, blob)
+                    if (
+                        blob is None
+                        and type_name == "ConversationStateStructure"
+                        and field_no == 1
+                    ):
+                        lacks_prompt = True
+                    continue
+                blob = _follow_blob(blob_id, nested_type)
+                if blob is None:
+                    if type_name == "ConversationStateStructure" and field_no == 1:
+                        lacks_prompt = True
+                    if type_name == "ConversationStateStructure" and field_no == 8:
+                        lacks_turn_or_user = True
+                    if type_name == "AgentConversationTurnStructure" and field_no == 1:
+                        lacks_turn_or_user = True
+                continue
+            if nested_type == "ConversationStep":
+                _enqueue_inline("step", payload, "ConversationStep", depth)
+                continue
+            if nested_type in _MESSAGE_TYPES:
+                _enqueue_inline("typed", payload, nested_type, depth)
+                continue
+            if nested_type in _LEAF_TYPES or nested_type in _BLOB_LEAF_TYPES:
+                continue
+            _enqueue_inline("unknown", payload, "", depth)
 
         if type_name == "ConversationTurnStructure":
             agent_payloads = [
@@ -482,13 +504,12 @@ def check_blob_closure_complete(
                         if user_blob is None:
                             lacks_turn_or_user = True
 
-    _walk_typed(cs_bytes, "ConversationStateStructure", 0)
     missing_ids = tuple(sorted(missing))
     is_complete = (
-        True
-        and len(missing) == 0
+        len(missing) == 0
         and not lacks_prompt
         and not lacks_turn_or_user
+        and not truncated
     )
     return BlobClosureStatus(
         has_conversation_state=True,
@@ -499,6 +520,7 @@ def check_blob_closure_complete(
         lacks_prompt=lacks_prompt,
         lacks_turn_or_user=lacks_turn_or_user,
         is_complete=is_complete,
+        truncated=truncated,
     )
 
 
