@@ -62,6 +62,45 @@ def get_cursor_projects_dir() -> Path:
     return Path.home() / ".cursor" / "projects"
 
 
+def get_agent_daemon_roots() -> list[Path]:
+    """Return candidate agent-host-daemon roots for the current user."""
+    return [
+        Path.home() / ".grok" / "agent-host-daemon",
+        Path.home() / ".cursor" / "agent-host-daemon",
+    ]
+
+
+def find_active_agent_daemon_roots() -> list[Path]:
+    """Return daemon roots that currently exist as directories."""
+    return [root for root in get_agent_daemon_roots() if root.is_dir()]
+
+
+def find_daemon_session_dir(composer_id: str) -> Optional[Path]:
+    """Return the first existing sessions/<composer_id> directory, or None."""
+    if not composer_id:
+        return None
+    for root in find_active_agent_daemon_roots():
+        session_dir = root / "sessions" / composer_id
+        if session_dir.is_dir():
+            return session_dir
+    return None
+
+
+def get_daemon_data_db_path(daemon_root: Path) -> Path:
+    """Return the daemon data.sqlite path for a daemon root."""
+    return Path(daemon_root) / "data.sqlite"
+
+
+def get_daemon_pid_path(daemon_root: Path) -> Path:
+    """Return the molten-daemon.pid path for a daemon root."""
+    return Path(daemon_root) / "molten-daemon.pid"
+
+
+def get_daemon_json_path(daemon_root: Path) -> Path:
+    """Return the daemon.json path for a daemon root."""
+    return Path(daemon_root) / "daemon.json"
+
+
 def sanitize_project_path(project_path: str) -> str:
     """Convert a project path to Cursor's sanitized directory name format.
 
