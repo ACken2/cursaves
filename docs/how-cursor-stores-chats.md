@@ -217,6 +217,39 @@ As of v0.8.2, cursaves combines multiple sources for maximum coverage:
 
 `cursaves migrate` scans all workspaces for chats tracked in the old format that are missing from `composer.composerHeaders`, and adds them with the correct `workspaceIdentifier`. This makes old chats appear in Cursor 3.0's sidebar without needing to manually re-open each one. Use `--dry-run` to preview first.
 
+## Cursor 3.32 / 3.35+ / 3.36+ Storage
+
+Cursor 3.32 moved the central chat index from the `composer.composerHeaders` JSON blob in `ItemTable` into a dedicated SQLite table named `composerHeaders` in the global DB. Each row is keyed by `composerId` and stores `workspaceId`, timestamps, archive/subagent flags, and a JSON `value` payload. Conversation header lists that used to live only inside `composerData.fullConversationHeadersOnly` can also be sharded as `composerConvHeaders:<cid>:<chunk>` rows in `cursorDiskKV`.
+
+On Linux, a local `file://` workspace directory name is:
+
+```
+md5(normpath(project_path) + str(st_ino))
+```
+
+`cursaves` uses that formula when the matching workspace directory already exists. Remote `vscode-remote://` workspaces still use their own URI-derived IDs.
+
+Cursor 3.35+ / 3.36+ also keeps a host-side agent store under:
+
+```
+~/.grok/agent-host-daemon/          # current grok-agents layout
+~/.cursor/agent-host-daemon/        # alternate Cursor layout
+├── data.sqlite                     # ItemTable + cursorDiskKV for daemon-wide keys
+├── molten-daemon.pid               # "<pid> <uuid>/<num>"
+├── daemon.json                     # includes "pid"
+└── sessions/<composerId>/
+    ├── meta.json                   # origin, updatedAtMs, ...
+    └── session.sqlite              # per-chat CAS blobs and migration markers
+```
+
+`meta.json` `origin` is either `"host-native"` (the daemon created the session) or `"migrated-from-renderer-cas"` (the daemon imported an existing `state.vscdb` chat). Host-native sessions can have `updatedAtMs` newer than `composerData.lastUpdatedAt`. `cursaves` treats the max of those timestamps as the chat's effective `lastUpdatedAt`.
+
+During migration, Cursor writes `agentHost:legacyMigration` into `session.sqlite`. The `anchors` count is derived from `UserMessage.conversationStateBlobId` (protobuf field 10). Those field-10 values point at nested `ConversationStateStructure` blobs, which themselves reference more `agentKv:blob:*` rows. A complete chat therefore needs the full recursive blob closure, not only the 32-byte IDs visible at the top of `composerData.conversationState`.
+
+`composerData.daemonSync` records the last renderer/daemon hand-back (`{"daemon": "daemon", "host": ""}`). Leaving a stale `daemonSync` after import skips the next load-time compare. `cursaves` strips `daemonSync` on import and on daemon-session repair so Cursor writes a fresh value after hand-back.
+
+If nested `agentKv:blob:*` rows are missing, `import-process.cjs` falls back to synthesizing bubbles from whatever it can read. That path records `anchors: 0` and can surface the `"Chat continued in two places"` banner even when `bubbleId` rows look identical. Exporting and restoring the recursive blob closure, then evicting a healable `anchors: 0` session, lets Cursor re-migrate from a complete `state.vscdb` snapshot.
+
 **Deletion (purge):**
 
 `cursaves purge` lists all chats with their key counts (a proxy for size), grouped by workspace. You can select individual chats by number, ranges, or all chats from a workspace. Deletion removes:
