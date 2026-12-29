@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from . import db, paths
+from . import cas, daemon, db, paths
 
 
 def _coerce_timestamp_ms(value: Any) -> int:
@@ -170,14 +170,79 @@ def read_snapshot_meta(snapshot_path: Path) -> dict:
         }
 
 
-def is_cursor_running() -> bool:
-    """Check if the main Cursor app process is running.
+_CURSOR_UI_REJECT_ARGS = frozenset({"--version", "--status", "--help", "-v", "-h"})
+_CURSOR_UI_JS_MARKERS = (
+    "/resources/app/",
+    "extensionHostProcess",
+    "bootstrap-fork",
+)
+_MACOS_CURSOR_EXEC = "Cursor.app/Contents/MacOS/Cursor"
 
-    On macOS, pgrep -x fails because the comm field is truncated to 16
-    characters. Instead we parse `ps -axo args` and look for the main
-    Cursor executable while excluding helpers, crash handlers, and the
-    macOS CursorUIViewService system process.
+
+def _split_cursor_cmdline(cmdline: str) -> tuple[str, list[str]]:
+    """Split a process command line into argv0 and remaining args."""
+    text = (cmdline or "").strip()
+    if not text:
+        return "", []
+    marker_at = text.find(_MACOS_CURSOR_EXEC)
+    if marker_at >= 0:
+        argv0 = text[: marker_at + len(_MACOS_CURSOR_EXEC)]
+        rest = text[marker_at + len(_MACOS_CURSOR_EXEC) :].strip()
+        return argv0, rest.split() if rest else []
+    if text[0] in {'"', "'"}:
+        quote = text[0]
+        end = text.find(quote, 1)
+        if end > 0:
+            argv0 = text[1:end]
+            rest = text[end + 1 :].strip()
+            return argv0, rest.split() if rest else []
+    parts = text.split()
+    return parts[0], parts[1:]
+
+
+def _is_cursor_ui_cmdline(cmdline: str) -> bool:
+    """Return True when cmdline is the main Cursor UI process.
+
+    Parses argv0 and args separately so workspace paths such as
+    ``.../cursaves`` or names containing ``Helper`` are never treated as
+    helper-process markers.
     """
+    text = (cmdline or "").strip()
+    argv0, args = _split_cursor_cmdline(cmdline)
+    if not argv0:
+        return False
+
+    helper_at = text.find("Cursor Helper.app")
+    ui_at = text.find(_MACOS_CURSOR_EXEC)
+    if helper_at >= 0 and (ui_at < 0 or helper_at < ui_at):
+        return False
+    if "Contents/Frameworks/" in argv0 or "Cursor Helper.app" in argv0:
+        return False
+
+    is_ui = False
+    if _MACOS_CURSOR_EXEC in argv0:
+        if "Contents/Frameworks/" in argv0 or "Cursor Helper.app" in argv0:
+            return False
+        is_ui = True
+    else:
+        base = os.path.basename(argv0).lower()
+        if base == "cursor" or (base.startswith("cursor") and base.endswith(".appimage")):
+            is_ui = True
+    if not is_ui:
+        return False
+
+    for arg in args:
+        if arg.startswith("--type="):
+            return False
+        if arg in _CURSOR_UI_REJECT_ARGS:
+            return False
+        if any(marker in arg for marker in _CURSOR_UI_JS_MARKERS):
+            return False
+    return True
+
+
+def is_cursor_running() -> bool:
+    """Check if the main Cursor UI process is running on macOS or Linux."""
     try:
         result = subprocess.run(
             ["ps", "-axo", "args"],
@@ -187,9 +252,7 @@ def is_cursor_running() -> bool:
         if result.returncode != 0:
             return False
         for line in result.stdout.splitlines():
-            if "Cursor.app/Contents/MacOS/Cursor" in line \
-                    and "Helper" not in line \
-                    and "Frameworks" not in line:
+            if _is_cursor_ui_cmdline(line):
                 return True
         return False
     except FileNotFoundError:
@@ -282,6 +345,44 @@ def _init_workspace_db(db_path: Path):
     conn.close()
 
 
+def _load_local_bubble_map(
+    composer_id: str,
+    local_keys: list[str],
+    cdb: db.CursorDB,
+) -> dict[str, dict]:
+    prefix_len = len(f"bubbleId:{composer_id}:")
+    bubbles: dict[str, dict] = {}
+    for key in local_keys:
+        val = cdb.get_json(key)
+        if isinstance(val, dict):
+            bubbles[key[prefix_len:]] = val
+    return bubbles
+
+
+def _apply_daemon_conflict_protection(
+    composer_id: str,
+    result: str,
+    local_bubble_map: dict[str, dict],
+    incoming_last_updated_at: Optional[int],
+) -> str:
+    if result not in ("identical", "incoming_newer"):
+        return result
+    if daemon.is_session_anchors_zero(composer_id):
+        return result
+    meta = daemon.read_session_meta(composer_id)
+    if not meta:
+        return result
+    if daemon.session_has_local_only_turns(composer_id, local_bubble_map):
+        return "local_ahead" if result == "identical" else "diverged"
+    if (
+        result == "identical"
+        and incoming_last_updated_at
+        and int(meta.get("updatedAtMs") or 0) > int(incoming_last_updated_at) + 2000
+    ):
+        return "local_ahead"
+    return result
+
+
 def _check_conflict(
     global_db_path: Path,
     composer_id: str,
@@ -289,6 +390,7 @@ def _check_conflict(
     incoming_header_ids: Optional[set[str]] = None,
     _cdb: Optional[db.CursorDB] = None,
     direct_read_only: bool = False,
+    incoming_last_updated_at: Optional[int] = None,
 ) -> str:
     """Compare local chat state against incoming snapshot.
 
@@ -307,15 +409,18 @@ def _check_conflict(
     if not global_db_path.exists():
         return "new"
 
+    local_bubble_map: dict[str, dict] = {}
     if _cdb is not None:
         local_keys = _cdb.list_keys(f"bubbleId:{composer_id}:")
         local_data = _cdb.get_json(f"composerData:{composer_id}")
         local_conv_headers = _cdb.get_conv_header_chunks(composer_id)
+        local_bubble_map = _load_local_bubble_map(composer_id, local_keys, _cdb)
     else:
         with db.CursorDB(global_db_path, direct_read_only=direct_read_only) as cdb:
             local_keys = cdb.list_keys(f"bubbleId:{composer_id}:")
             local_data = cdb.get_json(f"composerData:{composer_id}")
             local_conv_headers = cdb.get_conv_header_chunks(composer_id)
+            local_bubble_map = _load_local_bubble_map(composer_id, local_keys, cdb)
 
     if not local_keys or not isinstance(local_data, dict):
         return "new"
@@ -339,13 +444,16 @@ def _check_conflict(
     has_incoming_only = bool(incoming_only_bubbles) or bool(incoming_only_headers)
 
     if not has_local_only and not has_incoming_only:
-        return "identical"
+        result = "identical"
     elif has_local_only and has_incoming_only:
-        return "diverged"
+        result = "diverged"
     elif has_local_only:
-        return "local_ahead"
+        result = "local_ahead"
     else:
-        return "incoming_newer"
+        result = "incoming_newer"
+    return _apply_daemon_conflict_protection(
+        composer_id, result, local_bubble_map, incoming_last_updated_at
+    )
 
 
 def _load_pull_state() -> dict:
@@ -520,6 +628,72 @@ def _probe_has_headers_table(
         return cdb.has_table("composerHeaders")
 
 
+def _incoming_snapshot_updated_at(composer_data: dict) -> Optional[int]:
+    updated = max(
+        _coerce_timestamp_ms(composer_data.get("lastUpdatedAt")),
+        _coerce_timestamp_ms(composer_data.get("conversationCheckpointLastUpdatedAt")),
+    )
+    return updated if updated > 0 else None
+
+
+def _strip_daemon_sync(composer_data: Optional[dict]) -> bool:
+    if isinstance(composer_data, dict) and "daemonSync" in composer_data:
+        composer_data.pop("daemonSync", None)
+        return True
+    return False
+
+
+def _queue_daemon_reconcile(
+    composer_id: str,
+    _reconcile_cids: Optional[list[str]],
+    _reconcile_daemon: bool,
+) -> None:
+    if _reconcile_cids is not None:
+        if composer_id not in _reconcile_cids:
+            _reconcile_cids.append(composer_id)
+        return
+    if _reconcile_daemon:
+        daemon.reconcile_daemon_sessions([composer_id])
+
+
+def _decode_agent_blob_map(agent_blobs: dict) -> dict[str, bytes]:
+    import base64
+
+    decoded: dict[str, bytes] = {}
+    if not isinstance(agent_blobs, dict):
+        return decoded
+    for bid, bdata in agent_blobs.items():
+        try:
+            decoded[bid] = base64.b64decode(bdata)
+        except Exception:
+            continue
+    return decoded
+
+
+def _vscdb_blob_lookup(cdb: db.CursorDB) -> Callable[[str], Optional[bytes]]:
+    def _get_blob(blob_id: str) -> Optional[bytes]:
+        return cdb.get_item_binary(f"agentKv:blob:{blob_id}", table="cursorDiskKV")
+
+    return _get_blob
+
+
+def _vscdb_and_session_blob_lookup(
+    cdb: db.CursorDB, composer_id: str
+) -> Callable[[str], Optional[bytes]]:
+    session_blobs: Optional[dict[str, bytes]] = None
+
+    def _get_blob(blob_id: str) -> Optional[bytes]:
+        nonlocal session_blobs
+        val = cdb.get_item_binary(f"agentKv:blob:{blob_id}", table="cursorDiskKV")
+        if val is not None:
+            return val
+        if session_blobs is None:
+            session_blobs = daemon.read_session_blobs(composer_id)
+        return session_blobs.get(blob_id)
+
+    return _get_blob
+
+
 def import_snapshot(
     snapshot_path: Path,
     target_project_path: str,
@@ -528,6 +702,8 @@ def import_snapshot(
     _on_before_mutate: Optional[Callable[[Path], None]] = None,
     _cdb: Optional[db.CursorDB] = None,
     _direct_read_only: bool = False,
+    _reconcile_cids: Optional[list[str]] = None,
+    _reconcile_daemon: bool = True,
 ) -> bool:
     """Import a conversation snapshot into Cursor's databases.
 
@@ -586,6 +762,7 @@ def import_snapshot(
         global_db_path, composer_id, incoming_bubble_ids, incoming_header_ids,
         _cdb=_cdb,
         direct_read_only=_direct_read_only,
+        incoming_last_updated_at=_incoming_snapshot_updated_at(composer_data),
     )
     chat_name = composer_data.get("name", "Untitled")
     source_label = snapshot.get("sourceHost") or snapshot.get("sourceMachine") or "remote"
@@ -643,18 +820,69 @@ def import_snapshot(
                 )
             )
 
-        if not is_registered:
-            local_data = None
-            if _cdb is not None:
-                local_data = _cdb.get_json(f"composerData:{composer_id}")
-            elif global_db_path.exists():
-                with db.CursorDB(
-                    global_db_path, direct_read_only=_direct_read_only
-                ) as cdb:
-                    local_data = cdb.get_json(f"composerData:{composer_id}")
-            if not isinstance(local_data, dict):
-                local_data = composer_data
+        local_composer = None
+        local_bubble_map: dict[str, dict] = {}
+        missing_blobs: dict[str, str] = {}
+        read_handle = _cdb
+        owned_read = False
+        if read_handle is None and global_db_path.exists():
+            read_handle = db.CursorDB(
+                global_db_path, direct_read_only=_direct_read_only
+            )
+            owned_read = True
+        try:
+            if read_handle is not None:
+                local_composer = read_handle.get_json(f"composerData:{composer_id}")
+                local_keys = read_handle.list_keys(f"bubbleId:{composer_id}:")
+                local_bubble_map = _load_local_bubble_map(
+                    composer_id, local_keys, read_handle
+                )
+                for bid, bdata in (agent_blobs or {}).items():
+                    if (
+                        read_handle.get_item_binary(
+                            f"agentKv:blob:{bid}", table="cursorDiskKV"
+                        )
+                        is None
+                    ):
+                        missing_blobs[bid] = bdata
+            if not isinstance(local_composer, dict):
+                local_composer = composer_data if isinstance(composer_data, dict) else {}
 
+            anchors_zero = daemon.is_session_anchors_zero(composer_id)
+            can_heal_daemon = False
+            if anchors_zero and read_handle is not None:
+                decoded_missing = _decode_agent_blob_map(missing_blobs)
+
+                def _lookup_with_missing(blob_id: str) -> Optional[bytes]:
+                    if blob_id in decoded_missing:
+                        return decoded_missing[blob_id]
+                    return read_handle.get_item_binary(
+                        f"agentKv:blob:{blob_id}", table="cursorDiskKV"
+                    )
+
+                status = cas.check_blob_closure_complete(
+                    local_composer, _lookup_with_missing
+                )
+                can_heal_daemon = status.is_complete and not daemon.session_has_local_only_turns(
+                    composer_id, local_bubble_map
+                )
+        finally:
+            if owned_read and read_handle is not None:
+                read_handle.close()
+
+        already_registered = is_registered
+        has_daemon_sync = isinstance(local_composer, dict) and "daemonSync" in local_composer
+        needs_vscdb_write = (
+            bool(missing_blobs)
+            or not already_registered
+            or (can_heal_daemon and has_daemon_sync)
+        )
+        if already_registered and not missing_blobs and not can_heal_daemon:
+            print(f"  Skipped: \"{chat_name}\" — already up to date ({snap_count} msgs)")
+            return True
+
+        if needs_vscdb_write:
+            local_data = local_composer if isinstance(local_composer, dict) else composer_data
             _release_direct_read(_cdb)
 
             if not skip_backup:
@@ -669,30 +897,52 @@ def import_snapshot(
             if _on_before_mutate is not None:
                 _on_before_mutate(ws_dir)
 
-            target_ws_ident = _build_workspace_identifier(ws_dir)
-            if isinstance(local_data, dict):
-                local_data["workspaceIdentifier"] = target_ws_ident
-                write_cdb = db.CursorDB(global_db_path)
-                try:
+            write_cdb = db.CursorDB(global_db_path)
+            try:
+                if missing_blobs:
+                    import base64
+
+                    write_cdb.write_batch(
+                        [
+                            (f"agentKv:blob:{bid}", base64.b64decode(bdata))
+                            for bid, bdata in missing_blobs.items()
+                        ]
+                    )
+                composer_changed = False
+                if can_heal_daemon and _strip_daemon_sync(local_data):
+                    composer_changed = True
+                if not already_registered and isinstance(local_data, dict):
+                    local_data["workspaceIdentifier"] = _build_workspace_identifier(ws_dir)
+                    composer_changed = True
+                if composer_changed and isinstance(local_data, dict):
                     write_cdb.write_json(f"composerData:{composer_id}", local_data)
-                finally:
-                    write_cdb.close()
+            finally:
+                write_cdb.close()
 
-            _register_in_workspace(
-                composer_id,
-                local_data or composer_data,
-                ws_dir,
-                global_has_headers_table=has_headers_table,
-                direct_read_only=True,
-                meta_last_updated_at=meta_last_updated_at,
-            )
-            print(
-                f"  Re-registered: \"{chat_name}\" in workspace {ws_dir.name} "
-                f"({snap_count} msgs)"
-            )
-            return True
+            if not already_registered:
+                _register_in_workspace(
+                    composer_id,
+                    local_data or composer_data,
+                    ws_dir,
+                    global_has_headers_table=has_headers_table,
+                    direct_read_only=True,
+                    meta_last_updated_at=meta_last_updated_at,
+                )
+                print(
+                    f"  Re-registered: \"{chat_name}\" in workspace {ws_dir.name} "
+                    f"({snap_count} msgs)"
+                )
+            elif missing_blobs:
+                print(
+                    f"  Backfilled {len(missing_blobs)} blob(s) for \"{chat_name}\""
+                )
+            else:
+                print(f"  Skipped: \"{chat_name}\" — already up to date ({snap_count} msgs)")
+        elif can_heal_daemon:
+            print(f"  Skipped: \"{chat_name}\" — already up to date ({snap_count} msgs)")
 
-        print(f"  Skipped: \"{chat_name}\" — already up to date ({snap_count} msgs)")
+        if can_heal_daemon:
+            _queue_daemon_reconcile(composer_id, _reconcile_cids, _reconcile_daemon)
         return True
 
     if conflict == "new":
@@ -715,6 +965,7 @@ def import_snapshot(
             f"snapshot has {snap_count} from {source_label}"
         )
 
+    original_conflict = conflict
     if conflict == "diverged":
         # Both local and incoming have unique messages — they've branched.
         # Keep the local version untouched and import the incoming snapshot
@@ -737,6 +988,7 @@ def import_snapshot(
     else:
         ws_dir = find_or_create_workspace(target_path)
     composer_data["workspaceIdentifier"] = _build_workspace_identifier(ws_dir)
+    _strip_daemon_sync(composer_data)
 
     has_headers_table = _probe_has_headers_table(
         global_db_path, _cdb, _direct_read_only
@@ -856,6 +1108,9 @@ def import_snapshot(
             print(f"  Done: \"{final_name}\" ({final_msgs} msgs)")
     finally:
         verify_cdb.close()
+
+    if original_conflict in ("new", "incoming_newer"):
+        _queue_daemon_reconcile(composer_id, _reconcile_cids, _reconcile_daemon)
 
     return True
 
@@ -1190,12 +1445,30 @@ def evaluate_conversation_dirty(
         _coerce_timestamp_ms(header.get("conversationCheckpointLastUpdatedAt")),
         _coerce_timestamp_ms(local_data.get("lastUpdatedAt")),
         _coerce_timestamp_ms(local_data.get("conversationCheckpointLastUpdatedAt")),
+        daemon.get_daemon_session_updated_at_ms(composer_id),
     )
+
+    def _up_to_date_or_blob_upgrade() -> tuple[bool, str]:
+        if int(meta.get("blobClosureVersion") or 0) >= 2:
+            return (False, "up_to_date")
+        cs_bytes = cas.decode_conversation_state(local_data)
+        if cs_bytes is None:
+            return (False, "up_to_date")
+        get_blob = _vscdb_and_session_blob_lookup(global_cdb, composer_id)
+        status = cas.check_blob_closure_complete(local_data, get_blob)
+        if not status.is_complete:
+            return (False, "up_to_date")
+        top_ids = cas.extract_top_level_blob_ids(cs_bytes)
+        rec_blobs = cas.extract_recursive_agent_blobs(local_data, get_blob)
+        if len(rec_blobs) > len(top_ids):
+            return (True, "blob_closure_upgrade")
+        return (False, "up_to_date")
+
     if "lastUpdatedAt" in meta:
         meta_last_updated = _coerce_timestamp_ms(meta.get("lastUpdatedAt"))
         if local_updated_ms > meta_last_updated:
             return (True, "updated")
-        return (False, "up_to_date")
+        return _up_to_date_or_blob_upgrade()
 
     exported_ms = _parse_iso_to_epoch_ms(meta.get("exportedAt"))
     current_ms = int(time.time() * 1000) if now_ms is None else now_ms
@@ -1205,7 +1478,7 @@ def evaluate_conversation_dirty(
         and local_updated_ms > exported_ms + 2_000
     ):
         return (True, "updated")
-    return (False, "up_to_date")
+    return _up_to_date_or_blob_upgrade()
 
 
 def _extract_composer_id_from_snapshot_path(sf: Path) -> str:
@@ -1283,15 +1556,24 @@ def _can_fast_skip_snapshot(
     local_count = db.get_conversation_message_count(
         local_data, read_cdb.get_conv_header_chunks(cid)
     )
+
+    # Path 1: verified ledger match. Must run before any daemon meta.json
+    # stat() or session.sqlite open so steady-state pulls stay O(1).
+    if _is_snapshot_verified_in_ledger(sf, ws_dir, pull_state) and local_count >= meta_count:
+        return True
+
+    if int(meta.get("blobClosureVersion") or 0) >= 2:
+        return False
+    if daemon.is_session_anchors_zero(cid):
+        return False
+
     local_updated_ms = max(
         _coerce_timestamp_ms(conv_header.get("lastUpdatedAt")),
         _coerce_timestamp_ms(conv_header.get("conversationCheckpointLastUpdatedAt")),
         _coerce_timestamp_ms(local_data.get("lastUpdatedAt")),
         _coerce_timestamp_ms(local_data.get("conversationCheckpointLastUpdatedAt")),
+        daemon.get_daemon_session_updated_at_ms(cid),
     )
-
-    if _is_snapshot_verified_in_ledger(sf, ws_dir, pull_state) and local_count >= meta_count:
-        return True
 
     same_machine = meta.get("sourceMachine") == paths.get_machine_id()
     if same_machine and local_count >= meta_count:
@@ -1349,6 +1631,8 @@ def _import_specs(
     total_failure = 0
     repos_processed = 0
     read_cdb: Optional[db.CursorDB] = None
+    reconcile_cids: list[str] = []
+    reconcile_ledger_keys: dict[str, str] = {}
 
     def _make_before_mutate(cid: str):
         def _ensure_backups(ws_dir: Path) -> None:
@@ -1413,6 +1697,7 @@ def _import_specs(
                     if cid in mutated_cids:
                         paths.invalidate_headers_cache()
 
+                    queued_before = len(reconcile_cids)
                     ok = import_snapshot(
                         sf,
                         target_project_path,
@@ -1425,6 +1710,8 @@ def _import_specs(
                             else None
                         ),
                         _direct_read_only=use_direct_read,
+                        _reconcile_cids=reconcile_cids,
+                        _reconcile_daemon=False,
                     )
                     if ok:
                         total_success += 1
@@ -1433,18 +1720,30 @@ def _import_specs(
                                 ws_dir, direct_read_only=use_direct_read
                             )
                         fingerprint = _compute_snapshot_fingerprint(sf)
+                        ledger_key = f"{ws_dir.name}:{cid}"
                         if fingerprint is not None:
                             verified = pull_state.setdefault("verified", {})
                             if not isinstance(verified, dict):
                                 verified = {}
                                 pull_state["verified"] = verified
-                            verified[f"{ws_dir.name}:{cid}"] = fingerprint
+                            verified[ledger_key] = fingerprint
                             pull_state_dirty = True
+                        for queued_cid in reconcile_cids[queued_before:]:
+                            reconcile_ledger_keys[queued_cid] = ledger_key
                     else:
                         total_failure += 1
     finally:
         if mutated_cids:
             paths.invalidate_headers_cache()
+        if reconcile_cids:
+            reconcile_res = daemon.reconcile_daemon_sessions(reconcile_cids)
+            verified = pull_state.get("verified")
+            if isinstance(verified, dict):
+                for failed_cid in reconcile_res.failed_cids:
+                    ledger_key = reconcile_ledger_keys.get(failed_cid)
+                    if ledger_key and ledger_key in verified:
+                        verified.pop(ledger_key, None)
+                        pull_state_dirty = True
         if pull_state_dirty:
             _save_pull_state(pull_state)
 
@@ -1851,13 +2150,24 @@ def copy_between_workspaces(
 # ── Blob repair ──────────────────────────────────────────────────────────
 
 
+def _nested_blob_ids_from_bytes(blob: bytes) -> set[str]:
+    found: set[str] = set()
+    try:
+        fields = cas._parse_protobuf_fields(blob)
+    except ValueError:
+        return found
+    for _field_no, wire_type, value in fields:
+        if wire_type == 2 and isinstance(value, (bytes, bytearray)) and len(value) == 32:
+            found.add(bytes(value).hex())
+    return found
+
+
 def repair_missing_blobs(verbose: bool = False) -> tuple[int, int]:
     """Scan all conversations for missing agentKv blobs and backfill from snapshots.
 
     Returns (conversations_repaired, blobs_restored).
     """
     import base64
-    from .export import _extract_agent_blob_ids
 
     global_db_path = paths.get_global_db_path()
     if not global_db_path.exists():
@@ -1867,111 +2177,187 @@ def repair_missing_blobs(verbose: bool = False) -> tuple[int, int]:
     if not snapshots_dir.exists():
         return 0, 0
 
-    # Phase 1: Find conversations with missing blobs
-    missing_map: dict[str, set[str]] = {}  # composerId -> set of missing blob hex IDs
+    missing_map: dict[str, set[str]] = {}
+    present_ids: set[str] = set()
+    direct_ro = not is_cursor_running()
 
-    with db.CursorDB(global_db_path) as cdb:
+    # Phase 1: typed completeness scan. Offline repair uses a live read-only
+    # handle so the 1.8 GB global DB is not copied to /tmp.
+    cdb = db.CursorDB(global_db_path, direct_read_only=direct_ro)
+    try:
         all_keys = cdb.list_keys("composerData:")
+        get_blob = _vscdb_blob_lookup(cdb)
         for key in all_keys:
             cd = cdb.get_json(key)
             if not cd:
                 continue
-            refs = _extract_agent_blob_ids(cd)
-            if not refs:
-                continue
-
-            missing = set()
-            for bid in refs:
-                val = cdb.get_item_binary(f"agentKv:blob:{bid}", table="cursorDiskKV")
-                if val is None:
-                    missing.add(bid)
-
-            if missing:
+            status = cas.check_blob_closure_complete(cd, get_blob)
+            if status.missing_ids:
                 cid = key.split(":", 1)[1]
-                missing_map[cid] = missing
+                missing_map[cid] = set(status.missing_ids)
+        for bid_key in cdb.list_keys("agentKv:blob:"):
+            present_ids.add(bid_key.split(":", 2)[-1])
+    finally:
+        cdb.close()
 
     if not missing_map:
         if verbose:
             print("  No conversations with missing blobs.")
         return 0, 0
 
-    all_missing_ids = set()
-    for s in missing_map.values():
-        all_missing_ids |= s
+    all_missing_ids: set[str] = set()
+    for missing in missing_map.values():
+        all_missing_ids |= missing
 
     if verbose:
-        print(f"  {len(missing_map)} conversation(s) with {len(all_missing_ids)} unique missing blob(s)")
+        print(
+            f"  {len(missing_map)} conversation(s) with "
+            f"{len(all_missing_ids)} unique missing blob(s)"
+        )
 
-    # Phase 2: Scan snapshots that contain agentBlobs (version >= 3).
-    # Only decompress snapshots that might contain the missing blobs.
     restored_blobs: dict[str, bytes] = {}
+    candidate_ids = set(all_missing_ids)
+    consumed_snapshots: set[Path] = set()
 
+    def _unresolved() -> set[str]:
+        return all_missing_ids - set(restored_blobs.keys()) - present_ids
+
+    def _unresolved_candidates() -> set[str]:
+        return candidate_ids - set(restored_blobs.keys()) - present_ids
+
+    snapshot_files: list[Path] = []
     for project_dir in snapshots_dir.iterdir():
-        if not project_dir.is_dir():
-            continue
-        for sf in list_snapshot_files(project_dir):
-            if not all_missing_ids - set(restored_blobs.keys()):
-                break
+        if project_dir.is_dir():
+            snapshot_files.extend(list_snapshot_files(project_dir))
 
+    progressed = True
+    while progressed and _unresolved_candidates():
+        progressed = False
+        for sf in snapshot_files:
+            if sf in consumed_snapshots:
+                continue
             meta = read_snapshot_meta(sf)
             if meta.get("version", 1) < 3:
                 continue
-
-            if verbose:
-                print(f"  Scanning: {sf.name}")
-
+            composer_id = meta.get("composerId") or _extract_composer_id_from_snapshot_path(sf)
             try:
                 snap = read_snapshot_file(sf)
             except Exception:
                 continue
-
-            snap_blobs = snap.get("agentBlobs", {})
+            snap_blobs = snap.get("agentBlobs") or {}
             if not snap_blobs:
                 continue
-
-            found_any = False
+            matches = composer_id in missing_map or any(
+                bid in candidate_ids for bid in snap_blobs
+            )
+            if not matches:
+                continue
+            if verbose:
+                print(f"  Scanning: {sf.name}")
+            newly_restored: dict[str, bytes] = {}
             for bid, b64val in snap_blobs.items():
-                if bid in all_missing_ids and bid not in restored_blobs:
-                    try:
-                        restored_blobs[bid] = base64.b64decode(b64val)
-                        found_any = True
-                    except Exception:
-                        pass
-
-            if found_any and verbose:
-                count = sum(1 for b in snap_blobs if b in all_missing_ids)
-                print(f"    Found {count} matching blob(s)")
-
-        if not all_missing_ids - set(restored_blobs.keys()):
-            break
+                if bid in present_ids or bid in restored_blobs:
+                    continue
+                try:
+                    newly_restored[bid] = base64.b64decode(b64val)
+                except Exception:
+                    continue
+            if newly_restored:
+                restored_blobs.update(newly_restored)
+                consumed_snapshots.add(sf)
+                progressed = True
+                for blob in newly_restored.values():
+                    for nested_id in _nested_blob_ids_from_bytes(blob):
+                        if nested_id not in present_ids:
+                            candidate_ids.add(nested_id)
+                if verbose:
+                    print(f"    Restored candidate blob(s) from {sf.name}")
 
     if not restored_blobs:
         if verbose:
-            still_missing = len(all_missing_ids)
-            print(f"  No matching blobs found in snapshots ({still_missing} still missing)")
+            print(
+                f"  No matching blobs found in snapshots "
+                f"({len(_unresolved())} still missing)"
+            )
         return 0, 0
 
-    # Phase 3: Write restored blobs to the global DB
     backup_path = db.backup_db(global_db_path)
     if verbose:
         print(f"  Backed up global DB to {backup_path.name}")
 
-    with db.CursorDB(global_db_path) as cdb:
-        cdb.write_batch([
-            (f"agentKv:blob:{bid}", val)
-            for bid, val in restored_blobs.items()
-        ])
+    with db.CursorDB(global_db_path) as write_cdb:
+        write_cdb.write_batch(
+            [(f"agentKv:blob:{bid}", val) for bid, val in restored_blobs.items()]
+        )
 
     conversations_fixed = 0
+    restored_ids = set(restored_blobs.keys())
     for cid, missing in missing_map.items():
-        if missing & set(restored_blobs.keys()):
+        if missing & restored_ids:
             conversations_fixed += 1
 
-    remaining = len(all_missing_ids) - len(restored_blobs)
+    remaining = len(_unresolved())
     if verbose and remaining > 0:
-        print(f"  {remaining} blob(s) not found in any snapshot (from conversations not yet pushed)")
+        print(
+            f"  {remaining} blob(s) not found in any snapshot "
+            f"(from conversations not yet pushed)"
+        )
 
     return conversations_fixed, len(restored_blobs)
+
+
+def repair_daemon_sessions(verbose: bool = False) -> dict:
+    """Evict healable anchors:0 daemon sessions and strip stale daemonSync."""
+    result = {
+        "evicted": [],
+        "incomplete": [],
+        "local_only": [],
+        "skipped_cursor_running": False,
+        "skipped_daemon_alive": False,
+    }
+    global_db_path = paths.get_global_db_path()
+    if not global_db_path.exists():
+        return result
+
+    with db.CursorDB(global_db_path, direct_read_only=True) as cdb:
+        audit = daemon.audit_daemon_sessions(cdb)
+
+    result["incomplete"] = list(audit.get("incomplete_cids") or [])
+    result["local_only"] = list(audit.get("local_only_cids") or [])
+    healable = list(audit.get("healable_cids") or [])
+    if not healable:
+        if verbose:
+            print("  No healable anchors: 0 daemon sessions.")
+        return result
+
+    reconcile_res = daemon.reconcile_daemon_sessions(healable)
+    result["evicted"] = list(reconcile_res.evicted)
+    result["skipped_cursor_running"] = reconcile_res.skipped_cursor_running
+    result["skipped_daemon_alive"] = reconcile_res.skipped_daemon_alive
+
+    if not result["evicted"]:
+        return result
+
+    backed_up = False
+    write_cdb = db.CursorDB(global_db_path)
+    try:
+        for cid in result["evicted"]:
+            local_data = write_cdb.get_json(f"composerData:{cid}")
+            if not isinstance(local_data, dict) or "daemonSync" not in local_data:
+                continue
+            if not backed_up:
+                backup_path = db.backup_db(global_db_path)
+                if verbose:
+                    print(f"  Backed up global DB to {backup_path.name}")
+                backed_up = True
+            _strip_daemon_sync(local_data)
+            write_cdb.write_json(f"composerData:{cid}", local_data)
+    finally:
+        write_cdb.close()
+
+    if verbose:
+        print(f"  Evicted {len(result['evicted'])} healable daemon session(s).")
+    return result
 
 
 # ── Doctor: audit and recover orphaned chats ─────────────────────────
@@ -2097,6 +2483,23 @@ def doctor_audit() -> dict:
 
     orphaned.sort(key=lambda x: x["messageCount"], reverse=True)
 
+    daemon_audit = {
+        "roots": [],
+        "total_sessions": 0,
+        "host_native": 0,
+        "migrated_anchored": 0,
+        "anchors_zero": 0,
+        "anchors_zero_healable": 0,
+        "anchors_zero_incomplete": 0,
+        "anchors_zero_local_only": 0,
+        "healable_cids": [],
+        "incomplete_cids": [],
+        "local_only_cids": [],
+    }
+    if global_db_path.exists():
+        with db.CursorDB(global_db_path, direct_read_only=True) as daemon_cdb:
+            daemon_audit = daemon.audit_daemon_sessions(daemon_cdb)
+
     return {
         "storage": storage,
         "total": len(all_keys),
@@ -2104,6 +2507,7 @@ def doctor_audit() -> dict:
         "orphaned": orphaned,
         "empty": empty_count,
         "workspaces": workspace_summaries,
+        "daemon": daemon_audit,
     }
 
 
@@ -2625,4 +3029,5 @@ def purge_chats(
         except Exception:
             continue
 
+    daemon.reconcile_daemon_sessions(composer_ids, purge_all_keys=True)
     return len(composer_ids), total_keys
