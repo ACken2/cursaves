@@ -943,8 +943,7 @@ def _pull_behind(sync_dir: Path) -> int:
             "WARNING: Cursor is running. Close Cursor FIRST (Cmd+Q / quit),\n"
             "then import, then reopen Cursor. If you import while Cursor is\n"
             "running, Cursor will overwrite the sidebar registration on exit\n"
-            "and the imported chats will disappear.\n"
-            "Use --force to import anyway (not recommended).\n",
+            "and the imported chats will disappear.\n",
             file=sys.stderr,
         )
         return 0
