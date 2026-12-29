@@ -390,9 +390,13 @@ class TestDaemonPidAndReconcile(AgentHostDaemonTestCase):
         (self.daemon_root / "molten-daemon.pid").write_text("4242 uuid/1\n")
         (self.daemon_root / "daemon.json").write_text(json.dumps({"pid": 4242}))
 
-        with patch.object(daemon, "_get_process_cmdline", return_value="python3 recycled.py"):
+        with patch.object(daemon, "_linux_comm", return_value=None), patch.object(
+            daemon, "_get_process_argv", return_value=["python3", "recycled.py"]
+        ):
             self.assertFalse(daemon._is_pid_agent_daemon(4242))
-        with patch.object(daemon, "_get_process_cmdline", return_value="/usr/bin/grok-agents"):
+        with patch.object(daemon, "_linux_comm", return_value=None), patch.object(
+            daemon, "_get_process_argv", return_value=["/usr/bin/grok-agents"]
+        ):
             self.assertTrue(daemon._is_pid_agent_daemon(4242))
 
         killed = []
@@ -431,7 +435,8 @@ class TestDaemonPidAndReconcile(AgentHostDaemonTestCase):
             is_cursor_open=lambda: False,
         )
         self.assertEqual(empty.evicted, [])
-        self.assertEqual(empty.failed_cids, [])
+        self.assertIn("missing-cid", empty.failed_cids)
+        self.assertTrue(any("invalid session id" in err for err in empty.errors))
 
 
 class TestRecursiveCasAndExport(AgentHostDaemonTestCase):
@@ -982,6 +987,251 @@ class TestNoDaemonParity(AgentHostDaemonTestCase):
             self.assertEqual(result.evicted, [])
             deleted, _keys = importer.purge_chats([cid], force=True)
             self.assertEqual(deleted, 1)
+
+
+def _chain_blob_id(n: int) -> bytes:
+    return n.to_bytes(32, "big")
+
+
+class ChainedTurnFixture:
+    """15-turn UserMessage field-10 chain: 60+ blob hops across the closure."""
+
+    def __init__(self, turns: int = 15) -> None:
+        self.turns = turns
+        self.blobs: dict[str, bytes] = {}
+        self.user_ids: list[str] = []
+        prompt = _chain_blob_id(1)
+        self.blobs[prompt.hex()] = b'{"text":"chain-prompt"}'
+        next_state = None
+        for i in range(turns, 0, -1):
+            turn = _chain_blob_id(10 + i * 4)
+            agent = _chain_blob_id(11 + i * 4)
+            user = _chain_blob_id(12 + i * 4)
+            state = _chain_blob_id(13 + i * 4)
+            user_uuid = f"{i:08d}-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+            self.user_ids.append(user_uuid)
+            user_payload = (
+                pb_bytes(1, f"turn-{i}".encode("ascii"))
+                + pb_bytes(2, user_uuid.encode("ascii"))
+            )
+            if next_state is not None:
+                user_payload += pb_bytes(10, next_state)
+            self.blobs[user.hex()] = user_payload
+            self.blobs[agent.hex()] = pb_bytes(1, user)
+            self.blobs[turn.hex()] = pb_bytes(1, agent)
+            if i > 1:
+                state_payload = pb_bytes(1, prompt) + pb_bytes(8, turn)
+                self.blobs[state.hex()] = state_payload
+                next_state = state
+        first_turn = _chain_blob_id(10 + 1 * 4)
+        self.state_bytes = pb_bytes(1, prompt) + pb_bytes(8, first_turn)
+        self.conversation_state = encode_state(self.state_bytes)
+        self.prompt = prompt
+
+    def lookup(self, blob_hex: str):
+        return self.blobs.get(blob_hex)
+
+
+class TestReviewCasWorklist(AgentHostDaemonTestCase):
+    def test_fifteen_turn_chain_traverses_past_old_depth_cutoff(self):
+        fixture = ChainedTurnFixture(turns=15)
+        conv = {"conversationState": fixture.conversation_state}
+        extracted = cas.extract_recursive_agent_blobs(conv, fixture.lookup)
+        self.assertEqual(set(extracted), set(fixture.blobs))
+        self.assertGreaterEqual(len(extracted), 60)
+        status = cas.check_blob_closure_complete(conv, fixture.lookup)
+        self.assertTrue(status.is_complete)
+        self.assertFalse(status.truncated)
+        self.assertEqual(status.missing, 0)
+        self.assertEqual(status.reachable, len(fixture.blobs))
+
+    def test_max_blobs_sets_truncated_and_incomplete(self):
+        fixture = ChainedTurnFixture(turns=15)
+        conv = {"conversationState": fixture.conversation_state}
+        extracted = cas.extract_recursive_agent_blobs(
+            conv, fixture.lookup, max_blobs=3
+        )
+        self.assertEqual(len(extracted), 3)
+        status = cas.check_blob_closure_complete(
+            conv, fixture.lookup, max_blobs=3
+        )
+        self.assertTrue(status.truncated)
+        self.assertFalse(status.is_complete)
+
+
+class TestReviewPathTraversal(AgentHostDaemonTestCase):
+    def test_rejects_traversal_ids_and_session_symlinks(self):
+        victim = self.root / "victim"
+        victim.mkdir()
+        marker = victim / "keep.txt"
+        marker.write_text("untouched")
+        self.assertIsNone(
+            paths.resolve_safe_daemon_session_dir(self.daemon_root, "../../../victim")
+        )
+        self.assertIsNone(
+            paths.resolve_safe_daemon_session_dir(self.daemon_root, "/tmp/victim")
+        )
+        self.assertFalse(paths.is_valid_session_id("../../../victim"))
+        self.assertFalse(paths.is_valid_session_id("/tmp/victim"))
+
+        symlink_cid = "88888888-8888-8888-8888-888888888888"
+        symlink_path = self.daemon_root / "sessions" / symlink_cid
+        symlink_path.symlink_to(victim)
+        self.assertIsNone(
+            paths.resolve_safe_daemon_session_dir(self.daemon_root, symlink_cid)
+        )
+
+        stopped = []
+
+        def fake_stop(root, timeout_s=5.0):
+            stopped.append(root)
+            return True
+
+        with patch.object(daemon, "stop_agent_daemon", side_effect=fake_stop):
+            result = daemon.reconcile_daemon_sessions(
+                ["../../../victim", "/tmp/victim", symlink_cid],
+                daemon_roots=[self.daemon_root],
+                is_cursor_open=lambda: False,
+            )
+        self.assertEqual(stopped, [])
+        self.assertEqual(result.evicted, [])
+        self.assertIn("../../../victim", result.failed_cids)
+        self.assertIn("/tmp/victim", result.failed_cids)
+        self.assertTrue(marker.exists())
+        self.assertEqual(marker.read_text(), "untouched")
+        self.assertTrue(victim.is_dir())
+        self.assertTrue(symlink_path.is_symlink())
+
+
+class TestReviewUnreadableSessionSqlite(AgentHostDaemonTestCase):
+    def test_corrupt_session_sqlite_fails_closed_and_skips_eviction(self):
+        fixture = NestedCasFixture()
+        cid = "99999999-9999-9999-9999-999999999999"
+        self._seed_chat(cid, fixture, daemon_sync=True)
+        session_dir = self._write_session(
+            cid,
+            origin="migrated-from-renderer-cas",
+            updated_at_ms=1_700_000_000_000,
+            anchors=0,
+        )
+        (session_dir / "session.sqlite").write_bytes(b"this is not a sqlite database")
+        self.assertIsNone(
+            daemon._read_session_blobs_strict(cid, session_dir=session_dir)
+        )
+        self.assertEqual(daemon.read_session_blobs(cid, session_dir=session_dir), {})
+        self.assertTrue(
+            daemon.session_has_local_only_turns(cid, {}, session_dir=session_dir)
+        )
+
+        with patch("sys.stdout"):
+            daemon_res = importer.repair_daemon_sessions(verbose=False)
+        self.assertNotIn(cid, daemon_res["evicted"])
+        self.assertTrue(session_dir.is_dir())
+
+        snapshot = {
+            "version": 3,
+            "exportedAt": "2026-01-01T00:00:00+00:00",
+            "sourceMachine": "remote-machine",
+            "sourceProjectPath": self.project_path,
+            "projectIdentifier": paths.get_project_identifier(self.project_path),
+            "composerId": cid,
+            "composerData": {
+                "composerId": cid,
+                "name": "Daemon chat",
+                "conversationState": fixture.conversation_state,
+                "fullConversationHeadersOnly": [{"bubbleId": "b1", "type": 1}],
+            },
+            "agentBlobs": {
+                blob_hex: base64.b64encode(payload).decode("ascii")
+                for blob_hex, payload in fixture.blobs.items()
+            },
+            "bubbleEntries": {
+                "b1": {"text": "hello from user", "bubbleId": "b1", "type": 1}
+            },
+        }
+        meta = {
+            "composerId": cid,
+            "version": 3,
+            "messageCount": 1,
+            "blobClosureVersion": 2,
+        }
+        snap_path = self._write_snapshot(cid, snapshot, meta)
+        with patch("sys.stdout"), patch("sys.stderr"):
+            self.assertTrue(
+                importer.import_snapshot(
+                    snap_path, self.project_path, target_workspace_dir=self.ws_dir
+                )
+            )
+        self.assertTrue(session_dir.is_dir())
+
+
+class TestReviewLowSeverityHardening(AgentHostDaemonTestCase):
+    def test_pid_le_one_is_ignored(self):
+        (self.daemon_root / "molten-daemon.pid").write_text("1\n")
+        (self.daemon_root / "daemon.json").write_text(json.dumps({"pid": 0}))
+        self.assertEqual(daemon._read_daemon_pids(self.daemon_root), set())
+        (self.daemon_root / "molten-daemon.pid").write_text("-5\n")
+        (self.daemon_root / "daemon.json").write_text(json.dumps({"pid": 1}))
+        self.assertEqual(daemon._read_daemon_pids(self.daemon_root), set())
+
+        killed = []
+
+        def fake_kill(pid, sig):
+            killed.append((pid, sig))
+
+        with patch.object(daemon, "_read_daemon_pids", return_value={0, 1, -3}), patch.object(
+            daemon, "_is_pid_agent_daemon", return_value=True
+        ), patch.object(daemon.os, "kill", side_effect=fake_kill):
+            self.assertTrue(daemon.stop_agent_daemon(self.daemon_root, timeout_s=0.1))
+        self.assertEqual(killed, [])
+
+    def test_connect_ro_quotes_special_paths_and_closes_on_pragma_error(self):
+        weird_dir = self.root / "weird?dir#name with spaces"
+        weird_dir.mkdir()
+        db_path = weird_dir / "session.sqlite"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("CREATE TABLE ItemTable (key TEXT UNIQUE, value BLOB)")
+        conn.commit()
+        conn.close()
+        opened = daemon._connect_ro(db_path)
+        self.assertIsNotNone(opened)
+        opened.close()
+
+        closed = []
+
+        class FakeConn:
+            def execute(self, _sql):
+                raise sqlite3.Error("pragma failed")
+
+            def close(self):
+                closed.append(True)
+
+        with patch.object(daemon.sqlite3, "connect", return_value=FakeConn()):
+            self.assertIsNone(daemon._connect_ro(db_path))
+        self.assertEqual(closed, [True])
+
+    def test_pid_cmdline_matching_is_anchored(self):
+        with patch.object(daemon, "_linux_comm", return_value=None), patch.object(
+            daemon,
+            "_get_process_argv",
+            return_value=[
+                "tail",
+                "-f",
+                "/home/user/.grok/agent-host-daemon/daemon.log",
+            ],
+        ):
+            self.assertFalse(daemon._is_pid_agent_daemon(77))
+        with patch.object(daemon, "_linux_comm", return_value="grok-agents"):
+            self.assertTrue(daemon._is_pid_agent_daemon(77))
+        with patch.object(daemon, "_linux_comm", return_value=None), patch.object(
+            daemon,
+            "_get_process_argv",
+            return_value=[
+                "/usr/share/cursor/resources/app/resources/helpers/node",
+                "/usr/share/cursor/resources/app/extensions/cursor-agent-host/dist/agent-host-daemon/dist/bin/daemon.cjs",
+            ],
+        ):
+            self.assertTrue(daemon._is_pid_agent_daemon(77))
 
 
 if __name__ == "__main__":
